@@ -56,6 +56,9 @@ def _find_ytdlp():
 FFMPEG = _find_ffmpeg()
 YTDLP = _find_ytdlp()
 face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+eye_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + 'haarcascade_eye_tree_eyeglasses.xml'
+)
 USE_CHATTERMATE_API = False
 
 # ─── Hype keywords for smart moment detection ─────────────────────────
@@ -992,6 +995,19 @@ def _smooth_position_expression(positions, sample_interval=0.5):
         )
     return expression
 
+def _has_eye_evidence(gray, face):
+    fx, fy, fw, fh = face
+    eye_region = gray[fy:fy + int(fh * 0.7), fx:fx + fw]
+    if eye_region.size == 0:
+        return False
+    eyes = eye_cascade.detectMultiScale(
+        eye_region,
+        scaleFactor=1.1,
+        minNeighbors=4,
+        minSize=(max(8, fw // 8), max(8, fh // 8)),
+    )
+    return len(eyes) > 0
+
 def _detect_faces_in_frame(gray):
     """Find faces in the full frame and in typical webcam-overlay corners."""
     height, width = gray.shape[:2]
@@ -1018,7 +1034,7 @@ def _detect_faces_in_frame(gray):
             roi, scaleFactor=1.07, minNeighbors=3, minSize=(18, 18)
         ):
             found.append((int(origin_x + fx), int(origin_y + fy), int(fw), int(fh)))
-    return found
+    return [face for face in found if _has_eye_evidence(gray, face)]
 
 def _pick_webcam_face(detections, frame_width, frame_height):
     """Prefer a stable overlay webcam over a large in-game character face."""
