@@ -34,7 +34,7 @@ if errorlevel 1 (
 
 py -3.11 --version >nul 2>nul
 if errorlevel 1 (
-    echo [ERROR] Python 3.11 was not found. Install Python 3.11 (64-bit) first.
+    echo [ERROR] Python 3.11 was not found. Install Python 3.11 ^(64-bit^) first.
     pause
     exit /b 1
 )
@@ -48,6 +48,11 @@ if errorlevel 1 (
 )
 
 py -3.11 -u "%~dp0auto_clipper_cli.py" "%YT_URL%"
+if errorlevel 1 (
+    echo [ERROR] The clipper failed. See the output above.
+    pause
+    exit /b 1
+)
 
 echo.
 echo ======================================================================
