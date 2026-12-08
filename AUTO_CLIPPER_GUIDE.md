@@ -1,6 +1,6 @@
 # YouTube Shorts Auto-Clipper Guide
 
-For a single video, the only input is its YouTube link. The pipeline finds clip moments, renders vertical Shorts, and generates the upload metadata automatically. It does not publish to YouTube; upload the finished MP4 files and copy their generated metadata when publishing.
+The pipeline uses a YouTube link and video type to find clip moments, render vertical Shorts, and generate upload metadata. Upload the finished MP4 files and copy their generated metadata when publishing.
 
 ## Create Shorts from one link
 
@@ -13,12 +13,13 @@ py -3.11 -m pip install -r requirements.txt
 The clipper uses the FFmpeg bundled with `imageio-ffmpeg` (or FFmpeg on `PATH`) and finds yt-dlp from the active Python installation or `PATH`.
 
 1. Double-click **`make_shorts.bat`**.
-2. Paste the YouTube video link.
-3. Wait for processing to finish.
+2. Paste the YouTube video link and press Enter.
+3. Type the video type and press Enter. Press Enter on a blank line to use Gaming Stream.
+4. Wait for processing to finish.
 
-The output is saved under `generated_shorts/<channel>_<video>/`. Each Short uses a 9:16 stacked layout: gameplay fills the top 70%, and a zoomed, face-centered webcam fills the bottom 30%; the detected face is framed to occupy about 70% of that panel's height. Captions are smaller and positioned near the bottom of the gameplay panel. Clip sections use precise timestamp cuts to keep the burned-in captions aligned. Title and hashtag overlays are not burned into the video; they stay in the upload files. Gameplay reframing follows motion in the clip and eases between positions; the two sections meet without a divider. Each successfully rendered Short has a generated title, description, hashtags, and YouTube search tags. The output folder also contains:
+Gaming Stream uses the 9:16 split-screen layout with motion-tracked gameplay above a zoomed facecam. Stream, Football, Anime, and any other video type use a single centered crop that fills the 9:16 screen. Both layouts use the same moment selection and burned-in captions. The output is saved under `generated_shorts/<channel>_<video>/` with a title, description, hashtags, and YouTube search tags for each rendered Short.
 
-When captions are available, local clip selection favors distinct high-energy phrases, an opening hook, and a payoff near the end of a clip. If captions are unavailable, it falls back to evenly spaced clips.
+When captions are available, local clip selection favors distinct high-energy phrases, an opening hook, and a payoff near the end of a clip. If captions are unavailable, it falls back to evenly spaced clips. On videos longer than one hour, clip selection starts at 10:00. The output folder also contains these files.
 
 - `UPLOAD_READY.txt` — copy-ready captions per app (YouTube, TikTok, Instagram, X, Facebook/Threads, LinkedIn), a cover JPG, encore caption options, and YouTube tags.
 - `UPLOAD_READY.json` — the same details in structured form.

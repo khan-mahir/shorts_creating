@@ -3,26 +3,14 @@ title YouTube Stream Shorts Clipper
 color 0A
 cls
 echo ======================================================================
-echo       YOUTUBE SHORTS AUTO-CLIPPER (SPLIT-SCREEN + FACECAM)
+echo       YOUTUBE SHORTS AUTO-CLIPPER
 echo ======================================================================
 echo  - Format: 9:16 Vertical (1080x1920)
-echo  - Layout: Gameplay top + zoomed facecam bottom + captions
+echo  - Layout: Split-screen for gaming streams, full-screen crop for other videos
 echo  - Duration: 45 Seconds each
 echo  - ChatterMate API temporarily disabled
 echo  - Uses the local keyword-based clipper
 echo ======================================================================
-echo.
-
-set /p YT_URL="Paste YouTube Video URL: "
-
-if "%YT_URL%"=="" (
-    echo [ERROR] No URL provided. Exiting.
-    pause
-    exit /b
-)
-
-echo.
-echo [+] Starting auto-clipping process...
 echo.
 
 where py >nul 2>nul
@@ -47,7 +35,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-py -3.11 -u "%~dp0auto_clipper_cli.py" "%YT_URL%"
+py -3.11 -u "%~dp0auto_clipper_cli.py"
 if errorlevel 1 (
     echo [ERROR] The clipper failed. See the output above.
     pause

@@ -6,10 +6,11 @@ Uses local analysis by default; optional ChatterMate AI is currently disabled.
 Nothing is saved except the output folder.
 
 Usage:
-  Double-click make_shorts.bat → paste URL → done.
-  Or: python auto_clipper_cli.py <URL>
+  Double-click make_shorts.bat → paste URL → enter video type.
+  Or: python auto_clipper_cli.py <URL> [--video-type "Stream"]
 """
 
+import argparse
 import glob
 import os
 import sys
@@ -18,6 +19,7 @@ import cv2
 import re
 import html
 import json
+import math
 import time
 import unicodedata
 import shutil
@@ -234,27 +236,25 @@ def score_window(cues, window_start, window_end):
         score += 2.5
     return score, combined
 
-def find_best_moments(cues, total_sec, num_clips=10, clip_duration=45):
+def find_best_moments(cues, total_sec, num_clips=10, clip_duration=45, *, scan_start=0):
     """Find the top N non-overlapping high-retention moments from captions."""
-    if total_sec < clip_duration:
+    eligible_duration = total_sec - scan_start
+    if eligible_duration < clip_duration:
         return []
 
-    num_clips = min(num_clips, max(1, int((total_sec + 15) // (clip_duration + 15))))
+    num_clips = min(num_clips, max(1, int((eligible_duration + 15) // (clip_duration + 15))))
+    scan_end = total_sec - clip_duration
     if not cues:
-        latest_start = total_sec - clip_duration
         if num_clips == 1:
-            starts = [min(60, latest_start)]
+            starts = [min(scan_start + 60, scan_end)]
         else:
-            step = latest_start / (num_clips - 1)
-            starts = [i * step for i in range(num_clips)]
+            step = (scan_end - scan_start) / (num_clips - 1)
+            starts = [scan_start + i * step for i in range(num_clips)]
         return [(st, st + clip_duration) for st in starts]
 
     # Score every possible 45s window (step 15s)
     candidates = []
-    scan_start = 0
-    scan_end = total_sec - clip_duration
-
-    for t in range(int(scan_start), int(scan_end) + 1, 15):
+    for t in range(scan_start, int(scan_end) + 1, 15):
         ws = float(t)
         we = ws + clip_duration
         sc, text = score_window(cues, ws, we)
@@ -276,12 +276,11 @@ def find_best_moments(cues, total_sec, num_clips=10, clip_duration=45):
 
     # Keep strong transcript picks and use spaced windows only to fill remaining slots.
     if len(picked) < num_clips:
-        latest_start = total_sec - clip_duration
         if num_clips == 1:
-            fallback_starts = [min(60, latest_start)]
+            fallback_starts = [min(scan_start + 60, scan_end)]
         else:
-            step = latest_start / (num_clips - 1)
-            fallback_starts = [i * step for i in range(num_clips)]
+            step = (scan_end - scan_start) / (num_clips - 1)
+            fallback_starts = [scan_start + i * step for i in range(num_clips)]
         for ws in fallback_starts:
             we = min(ws + clip_duration, float(total_sec))
             if all(ws >= pe + 15 or we <= ps - 15 for _, ps, pe, _ in picked):
@@ -454,15 +453,15 @@ def _call_chattermate(prompt):
 
 
 def generate_ai_shorts(cues, total_sec, num_clips, clip_duration,
-                       channel_name, video_title):
+                       channel_name, video_title, *, scan_start=0):
     candidates = []
     scan_end = total_sec - clip_duration
-    for start in range(0, int(scan_end) + 1, 15):
+    for start in range(scan_start, int(scan_end) + 1, 15):
         end = min(float(start + clip_duration), float(total_sec))
         score, transcript = score_window(cues, float(start), end)
         if transcript.strip():
             candidates.append((score, float(start), end, transcript[:1200]))
-    if not candidates or candidates[-1][1] < scan_end:
+    if scan_end >= scan_start and (not candidates or candidates[-1][1] < scan_end):
         start = float(scan_end)
         score, transcript = score_window(cues, start, float(total_sec))
         if transcript.strip():
@@ -1206,10 +1205,10 @@ def get_video_info(url):
     parts = line.split("|||")
     if len(parts) >= 3:
         try:
-            duration = int(float(parts[2].strip()))
+            duration = float(parts[2].strip())
         except ValueError as exc:
             raise RuntimeError("YouTube did not provide a valid video duration.") from exc
-        if duration > 0:
+        if math.isfinite(duration) and duration > 0:
             return parts[0].strip(), parts[1].strip(), duration
     raise RuntimeError("Could not read the video title, channel, and duration from YouTube.")
 
@@ -1302,12 +1301,14 @@ def download_captions(url, out_dir):
 #  MAIN PIPELINE
 # ═══════════════════════════════════════════════════════════════════════
 
-def run_full_pipeline(url):
+def run_full_pipeline(url, *, video_type="Gaming Stream"):
     start_time = time.time()
+    gaming_stream = " ".join(video_type.casefold().split()) == "gaming stream"
     print("\n" + "="*70, flush=True)
     print(" 🚀 FULLY AUTOMATIC YOUTUBE SHORTS PIPELINE", flush=True)
     print("="*70, flush=True)
     print(f" URL: {url}", flush=True)
+    print(f" Video type: {video_type}", flush=True)
     print("="*70 + "\n", flush=True)
 
     # ── Step 1: Fetch video info ──────────────────────────────────────
@@ -1352,7 +1353,10 @@ def run_full_pipeline(url):
     # ── Step 3: Find best moments ─────────────────────────────────────
     if total_sec < 45:
         raise RuntimeError("The source video is shorter than the 45-second minimum.")
-    num_shorts = min(10, max(1, int((total_sec + 15) // 60)))
+    scan_start = 600 if total_sec > 3600 else 0
+    if scan_start:
+        print("       Video is longer than one hour. Clip selection starts at 00:10:00.", flush=True)
+    num_shorts = min(10, max(1, int((total_sec - scan_start + 15) // 60)))
     print(f"[3/6] 🔍 Analyzing transcript for up to {num_shorts} moments...", flush=True)
     clip_duration = 45
     ai_metadata = None
@@ -1360,7 +1364,8 @@ def run_full_pipeline(url):
         print("       Using ChatterMate AI to rank clips and write captions...", flush=True)
         try:
             ai_metadata = generate_ai_shorts(
-                cues, total_sec, num_shorts, clip_duration, channel_name, video_title
+                cues, total_sec, num_shorts, clip_duration, channel_name, video_title,
+                scan_start=scan_start,
             )
             moments = [(item["start"], item["end"]) for item in ai_metadata]
             print("       ChatterMate returned AI clip picks and platform captions.", flush=True)
@@ -1369,7 +1374,8 @@ def run_full_pipeline(url):
             print("       Falling back to local ranking until the API accepts live requests.", flush=True)
             ai_metadata = None
             moments = find_best_moments(
-                cues, total_sec, num_clips=num_shorts, clip_duration=clip_duration
+                cues, total_sec, num_clips=num_shorts, clip_duration=clip_duration,
+                scan_start=scan_start,
             )
     else:
         if USE_CHATTERMATE_API and api_key:
@@ -1379,7 +1385,8 @@ def run_full_pipeline(url):
         else:
             print("       ChatterMate API disabled; using local clip selection and metadata.", flush=True)
         moments = find_best_moments(
-            cues, total_sec, num_clips=num_shorts, clip_duration=clip_duration
+            cues, total_sec, num_clips=num_shorts, clip_duration=clip_duration,
+            scan_start=scan_start,
         )
     for i, (st, en) in enumerate(moments, 1):
         print(f"       Clip {i:2d}: {sec_to_hms(st)} → {sec_to_hms(en)}", flush=True)
@@ -1466,25 +1473,31 @@ def run_full_pipeline(url):
             print(f"         ⚠ Download failed for clip {idx}: {message}", flush=True)
             continue
 
-        layout = analyze_vertical_layout(actual_raw)
-        face_found = layout["face_found"]
-
         # Generate ASS subtitles
         generate_ass(cues, st, en, ass_temp)
 
         # Escape paths for ffmpeg
         ass_esc = os.path.abspath(ass_temp).replace("\\", "/").replace(":", r"\:")
 
-        filter_graph = (
-            f"[0:v]crop={layout['game_width']}:{layout['game_height']}:"
-            f"{layout['game_x']}:{layout['game_y']},scale=1080:1344[game]; "
-            f"[0:v]crop={layout['face_width']}:{layout['face_height']}:"
-            f"{layout['face_x']}:{layout['face_y']},"
-            f"scale=1080:576:force_original_aspect_ratio=increase,"
-            f"crop=1080:576[cam]; "
-            f"[game][cam]vstack=inputs=2,setsar=1[stacked]; "
-            f"[stacked]subtitles='{ass_esc}'[vout]"
-        )
+        if gaming_stream:
+            layout = analyze_vertical_layout(actual_raw)
+            layout_filters = (
+                f"[0:v]crop={layout['game_width']}:{layout['game_height']}:"
+                f"{layout['game_x']}:{layout['game_y']},scale=1080:1344[game]; "
+                f"[0:v]crop={layout['face_width']}:{layout['face_height']}:"
+                f"{layout['face_x']}:{layout['face_y']},"
+                "scale=1080:576:force_original_aspect_ratio=increase,"
+                "crop=1080:576[cam]; "
+                "[game][cam]vstack=inputs=2,setsar=1[framed]"
+            )
+            layout_status = "👤 Face found" if layout["face_found"] else "⚠ Face fallback"
+        else:
+            layout_filters = (
+                "[0:v]scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2,"
+                "crop=1080:1920,setsar=1[framed]"
+            )
+            layout_status = "Full-screen crop"
+        filter_graph = f"{layout_filters}; [framed]subtitles='{ass_esc}'[vout]"
 
         cmd_render = [
             FFMPEG, "-y",
@@ -1514,7 +1527,6 @@ def run_full_pipeline(url):
 
         if render_succeeded:
             mb = round(os.path.getsize(final_mp4) / (1024*1024), 1)
-            face_str = "👤 Face found" if face_found else "⚠ Face fallback"
             cover_name = f"Short_{idx:02d}_cover.jpg"
             cover_path = os.path.join(out_dir, cover_name)
             if extract_cover_frame(final_mp4, cover_path, 3.0):
@@ -1523,7 +1535,7 @@ def run_full_pipeline(url):
             else:
                 meta["cover"] = ""
                 cover_str = "⚠ no cover"
-            print(f"         ✅ {mb} MB | {face_str} | {cover_str}", flush=True)
+            print(f"         ✅ {mb} MB | {layout_status} | {cover_str}", flush=True)
             meta["filename"] = filename
             rendered_files.append(meta)
         else:
@@ -1660,13 +1672,22 @@ def run_full_pipeline(url):
 
 # ═══════════════════════════════════════════════════════════════════════
 
-if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        target_url = sys.argv[1].strip()
-    else:
-        target_url = input("\n🔗 Paste YouTube URL here: ").strip()
+def main():
+    parser = argparse.ArgumentParser(description="Create vertical Shorts from a YouTube video.")
+    parser.add_argument("url", nargs="?", help="YouTube video URL")
+    parser.add_argument("--video-type", help="Use Gaming Stream for split-screen or another type for a full-screen crop")
+    args = parser.parse_args()
 
-    if target_url:
-        run_full_pipeline(target_url)
-    else:
-        print("No URL provided.")
+    target_url = (args.url if args.url is not None else input("Paste YouTube video URL: ")).strip()
+    if not target_url:
+        raise SystemExit("No YouTube URL provided.")
+
+    video_type = args.video_type
+    if video_type is None and args.url is None:
+        print("Video types include Gaming Stream, Stream, Football, and Anime.", flush=True)
+        video_type = input("Video type [Gaming Stream]: ")
+    run_full_pipeline(target_url, video_type=(video_type or "").strip() or "Gaming Stream")
+
+
+if __name__ == "__main__":
+    main()
