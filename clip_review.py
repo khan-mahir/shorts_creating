@@ -15,7 +15,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from clip_selection import file_revision, write_selection
+from clip_selection import SELECTION_NAME, file_revision, write_selection
 
 
 MODEL = "qwen3-vl:2b-instruct"
@@ -157,7 +157,9 @@ def _activity(technical):
     edge_heavy = (np.maximum(left, right) >= 0.20) & (center < 0.045)
     # A single hard cut can change most pixels without showing sustained action.
     motion[motion > 0.7] *= 0.20
-    visual = np.clip(motion / 0.22, 0, 1)
+    # Preserve contrast between peaks during sustained high-motion gameplay.
+    motion_scale = max(0.22, float(np.quantile(motion, 0.90)) / 0.85)
+    visual = np.clip(motion / motion_scale, 0, 1)
     levels = np.full(len(visual), -70.0)
     for at, level in technical.loudness:
         index = min(int(at * SAMPLE_RATE), len(levels) - 1)
@@ -166,6 +168,93 @@ def _activity(technical):
     combined = np.maximum(visual, 0.8 * audio)
     smoothed = np.convolve(combined, (0.25, 0.5, 0.25), mode="full")[1:len(combined) + 1]
     return smoothed, edge_heavy
+
+
+def _edit_window(item):
+    """Find a shorter cut that puts measurable activity near both ends."""
+    technical = item.technical
+    if technical.frames is None or not technical.has_audio or not technical.vertical:
+        return None
+    activity, edge_heavy = _activity(technical)
+    sample_count = len(activity)
+    best = None
+    best_score = float("-inf")
+    for first in range(min(12 * SAMPLE_RATE, sample_count)):
+        for last in range(max(first + 20 * SAMPLE_RATE, sample_count - 18 * SAMPLE_RATE), sample_count + 1):
+            if first + sample_count - last < 3 * SAMPLE_RATE:
+                continue
+            start = first / SAMPLE_RATE
+            end = min(technical.duration, last / SAMPLE_RATE)
+            if any(s < start < e or s < end < e for s, e, _ in item.cues):
+                continue
+            if any(s < end and e > start for s, e in technical.picture_issues):
+                continue
+            section = activity[first:last]
+            lead = section[1:5 * SAMPLE_RATE]
+            tail_at = max(len(section) - 15 * SAMPLE_RATE, int(len(section) * 0.6))
+            tail = section[tail_at:-2 * SAMPLE_RATE]
+            if len(tail) == 0 or np.mean(edge_heavy[first:last]) >= 0.30:
+                continue
+            hook, payoff = float(np.max(lead)), float(np.max(tail))
+            if hook + payoff < 0.45:
+                continue
+            reaction = len(section) - tail_at - int(np.argmax(tail))
+            score = hook + payoff - 0.035 * abs(reaction / SAMPLE_RATE - 3) - 0.008 * start
+            if score > best_score:
+                best, best_score = (start, end), score
+    return best
+
+
+def _try_editorial_cut(ffmpeg, folder, item, window, references):
+    start, end = window
+    original = folder / item.filename
+    try:
+        with tempfile.TemporaryDirectory(prefix="_editorial_", dir=folder) as temporary:
+            export = Path(temporary) / item.filename
+            result = subprocess.run(
+                [ffmpeg, "-v", "error", "-nostdin", "-ss", str(start), "-i", str(original),
+                 "-t", str(end - start), "-map", "0:v:0", "-map", "0:a:0", "-c:v", "libx264",
+                 "-preset", "veryfast", "-crf", "21", "-maxrate", "24M", "-bufsize", "48M",
+                 "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart+negative_cts_offsets",
+                 "-use_editlist", "0", str(export)],
+                capture_output=True, timeout=180,
+            )
+            if result.returncode:
+                item.note = "Automatic cut could not be exported."
+                return item
+            cues = [(max(0, s - start), min(end - start, e - start), text)
+                    for s, e, text in item.cues if s < end and e > start]
+            candidate = ClipReview(item.filename, cues, _technical_review(ffmpeg, export))
+            _fast_review(candidate)
+            if candidate.verdict == "Skip" or not _usable(candidate):
+                item.note = "The new cut failed playback checks."
+                return item
+            if candidate.borderline:
+                _review_borderline(Path(temporary), Path(temporary) / REPORT_NAME, [candidate], [candidate])
+            if candidate.verdict != "Ready" and _quality(candidate) <= _quality(item):
+                item.note = "The latest cut did not improve the score."
+                return item
+            signature = _duplicate_signatures(candidate.technical.frames)
+            if any(_is_duplicate(signature, reference) for reference in references):
+                item.note = "The automatic cut resembles an already approved clip."
+                return item
+            if file_revision(original.stat()) != item.revision:
+                item.note = "The source export changed during automatic editing."
+                return item
+            backup = folder / "_before_editorial_edits"
+            backup.mkdir(exist_ok=True)
+            original_copy = backup / item.filename
+            if not original_copy.exists():
+                backup_temp = Path(temporary) / "previous.mp4"
+                shutil.copy2(original, backup_temp)
+                backup_temp.replace(original_copy)
+            export.replace(original)
+            candidate.revision = file_revision(original.stat())
+            candidate.note = f"Automatically trimmed to {_time(start)}–{_time(end)} of the prior export."
+            return candidate
+    except (OSError, subprocess.TimeoutExpired):
+        item.note = "Automatic cut could not finish."
+        return item
 
 
 def _fast_review(item):
@@ -486,11 +575,52 @@ def _save_report(report, reviews, summary):
         temp.unlink(missing_ok=True)
 
 
-def write_clip_review(ffmpeg, folder, clips):
+def _usable(item):
+    check = item.technical
+    return (check.score is not None and check.duration > 0 and check.has_audio
+            and check.vertical and not check.invalid_video and not check.bad_true_peak)
+
+
+def _quality(item):
+    if item.editorial:
+        editorial = sum(item.editorial[key] for key in EDITORIAL_FIELDS) * 2.5
+        return (item.score + editorial) / 2
+    return item.score
+
+
+def _edit_until_ready(ffmpeg, folder, item, references):
+    history = [f"{_quality(item):.1f}"]
+    stop = "Reached the three-edit limit."
+    for attempt in range(1, 4):
+        window = _edit_window(item)
+        if window is None:
+            stop = "No further suitable cut was found."
+            break
+        print(f"       Editing {item.filename} (attempt {attempt}/3)", flush=True)
+        candidate = _try_editorial_cut(ffmpeg, folder, item, window, references)
+        if candidate is item:
+            stop = item.note or "No improvement."
+            break
+        item = candidate
+        history.append(f"{_quality(item):.1f}")
+        if item.verdict == "Ready":
+            break
+    if item.verdict != "Ready" and _usable(item):
+        item.verdict = "Ready"
+        item.reason = f"Best available version. {stop} Review feedback: {item.reason}"
+        item.edit = ""
+    item.note = f"Retained scores: {' -> '.join(history)}. {item.note}".strip()
+    return item
+
+
+def write_clip_review(ffmpeg, folder, clips, *, auto_edit=False, preserve_ready=False, protected=()):
     """Review (filename, subtitle cues) pairs and publish the Ready selection locally."""
     batch = list(clips)
     folder = Path(folder)
-    write_selection(folder, [], reviewing=True)
+    saved = folder / SELECTION_NAME
+    previous = json.loads(saved.read_text(encoding="utf-8")) if preserve_ready and saved.is_file() else {}
+    previous_ready = {entry["file"]: entry for entry in previous.get("ready", [])}
+    write_selection(folder, list(previous_ready.values()), reviewing=True)
     reviews = []
     for index, (filename, cues) in enumerate(batch, 1):
         print(f"       [{index}/{len(batch)}] Checking {filename}", flush=True)
@@ -501,16 +631,29 @@ def write_clip_review(ffmpeg, folder, clips):
             revision = None
         item = ClipReview(filename, cues, _technical_review(ffmpeg, path), revision=revision)
         _fast_review(item)
+        if (revision and previous_ready.get(filename) == {"file": filename, **revision}
+                and item.technical.score is not None and item.verdict != "Skip"):
+            item.verdict, item.borderline = "Ready", False
+            item.reason, item.edit = "The unchanged export passed its previous review.", ""
         reviews.append(item)
     _mark_duplicates(reviews)
-    for item in reviews:
-        item.technical.frames = None
-
     report = folder / REPORT_NAME
     candidates = sorted((item for item in reviews if item.borderline), key=_rank_key, reverse=True)
     summary = "Fast review complete. No clips needed a second opinion." if reviews else "No clips were rendered."
     if candidates:
         summary = _review_borderline(folder, report, reviews, candidates)
+    if auto_edit:
+        references = [_duplicate_signatures(item.technical.frames) for item in reviews
+                      if item.verdict == "Ready" and item.technical.frames is not None]
+        for index, item in enumerate(reviews):
+            if item.verdict != "Needs an edit" or item.filename in protected:
+                continue
+            result = _edit_until_ready(ffmpeg, folder, item, references)
+            reviews[index] = result
+            if result.verdict == "Ready":
+                references.append(_duplicate_signatures(result.technical.frames))
+    for item in reviews:
+        item.technical.frames = None
 
     ready = []
     for item in sorted(reviews, key=_rank_key, reverse=True):

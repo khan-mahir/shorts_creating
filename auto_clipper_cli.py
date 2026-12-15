@@ -1685,8 +1685,20 @@ def run_full_pipeline(url, *, video_type="Gaming Stream"):
         )
     else:
         moments = [(item["start"], item["end"]) for item in ai_metadata]
-    if not moments:
-        print("       No moments cleared the quality cutoff.", flush=True)
+    target = min(MAX_SHORTS, int((total_sec - scan_start) // clip_duration))
+    if len(moments) < target and ai_metadata is None:
+        # Reserve enough room for the remaining full-length clips while retaining ranked starts.
+        selected = sorted(start for start, _ in moments)
+        for index in range(target):
+            if len(selected) == target:
+                break
+            start = scan_start + index * clip_duration
+            if all(abs(start - other) >= clip_duration for other in selected):
+                selected.append(start)
+        if len(selected) < target:
+            selected = [scan_start + index * clip_duration for index in range(target)]
+        moments = [(start, start + clip_duration) for start in sorted(selected)]
+        print(f"       Filled the batch with {len(moments)} non-overlapping windows.", flush=True)
     for i, (st, en) in enumerate(moments, 1):
         print(f"       Clip {i:2d}: {sec_to_hms(st)} → {sec_to_hms(en)}", flush=True)
     print(flush=True)
@@ -1758,6 +1770,62 @@ def run_full_pipeline(url, *, video_type="Gaming Stream"):
             meta["subtitle_cues"] = timed_subtitles
             rendered_files.append(meta)
 
+    print("\n[6/7] Reviewing and editing the exported clips...", flush=True)
+    folder = Path(out_dir)
+    for cycle in range(3):
+        report = write_clip_review(
+            FFMPEG, folder, ((meta["filename"], meta["subtitle_cues"]) for meta in rendered_files),
+            auto_edit=True, preserve_ready=cycle > 0,
+        )
+        selection = json.loads((folder / SELECTION_NAME).read_text(encoding="utf-8"))
+        approved = {entry["file"] for entry in selection["ready"]}
+        for meta in rendered_files:
+            if meta["filename"] not in approved:
+                failed = folder / meta["filename"]
+                if failed.exists():
+                    held = folder / "_held"
+                    held.mkdir(exist_ok=True)
+                    failed.replace(held / failed.name)
+        rendered_files = [meta for meta in rendered_files if meta["filename"] in approved]
+        if len(rendered_files) >= target or cycle == 2:
+            break
+        write_selection(folder, selection["ready"], reviewing=True)
+        filled = {meta["index"] for meta in rendered_files}
+        for idx in range(1, target + 1):
+            if idx in filled:
+                continue
+            start = next((at for at in range(scan_start, int(total_sec - clip_duration) + 1, clip_duration)
+                          if all(at >= end or at + clip_duration <= begin for begin, end in moments)), None)
+            if start is None:
+                if idx > len(metadata_list):
+                    continue
+                start = metadata_list[idx - 1]["start"]
+            end = start + clip_duration
+            moments.append((start, end))
+            lines = [cue for cue in cues if cue[0] < end and cue[1] > start]
+            translated = english_subtitle_cues(lines, caption_lang)
+            captions = [text for _, _, text in translated]
+            title = generate_short_title(captions, idx, "Video Highlight", used_titles)
+            used_titles.add(title_key(title))
+            filename = f"Short_{idx:02d}_{safe_filename(title, 40)}.mp4"
+            print(f"       Replacing missing clip {idx} (attempt {cycle + 1}/2)", flush=True)
+            timed = export_clip(url, start, end, translated, gaming_stream, out_dir, filename)
+            if timed is None:
+                continue
+            clip_text = " ".join(captions).lower()
+            desc, hashtags = generate_description(english_channel, video_title, idx, clip_text, source_url=url)
+            rendered_files.append({
+                "index": idx, "start": start, "end": end, "title": title, "description": desc,
+                "hashtags": hashtags, "tags": generate_upload_tags(english_channel, title, clip_text),
+                "platforms": generate_platform_pack(title, desc, hashtags, english_channel),
+                "encore": generate_encore_pack(title, hashtags), "source_url": url,
+                "filename": filename, "subtitle_cues": timed,
+            })
+        rendered_files.sort(key=lambda meta: meta["index"])
+    print(f"       Review saved to {report.name}", flush=True)
+    if len(rendered_files) < MAX_SHORTS:
+        print(f"       Only {len(rendered_files)} usable clips could be prepared from this source.", flush=True)
+
     for subtitle_path in Path(out_dir).glob("captions.*.vtt"):
         try:
             subtitle_path.unlink(missing_ok=True)
@@ -1765,7 +1833,7 @@ def run_full_pipeline(url, *, video_type="Gaming Stream"):
             pass
 
     # ── Step 6: Write UPLOAD_READY.txt ────────────────────────────────
-    print(f"\n[6/7] 📄 Writing upload metadata...", flush=True)
+    print(f"\n[7/7] 📄 Writing upload metadata...", flush=True)
     upload_file = os.path.join(out_dir, "UPLOAD_READY.txt")
     with open(upload_file, "w", encoding="utf-8") as f:
         f.write("=" * 70 + "\n")
@@ -1866,10 +1934,6 @@ def run_full_pipeline(url, *, video_type="Gaming Stream"):
         f.write("\n5. Encore: about 7 days later, repost the winner with an encore caption from UPLOAD_READY.txt.\n")
         f.write("=" * 70 + "\n")
 
-    print("\n[7/7] Reviewing the exported clips...", flush=True)
-    report = write_clip_review(FFMPEG, out_dir, ((meta["filename"], meta["subtitle_cues"]) for meta in rendered_files))
-    print(f"       Review saved to {report.name}", flush=True)
-
     elapsed = round((time.time() - start_time) / 60, 1)
     print(f"\n{'='*70}", flush=True)
     print(f" ✅ ALL DONE! {len(rendered_files)} shorts rendered in {elapsed} minutes.", flush=True)
@@ -1919,21 +1983,36 @@ def repair_batch(folder, video_type):
         if cues and not english_cues:
             raise RuntimeError("Source captions could not be translated for the repair.")
 
-    repaired_folder = Path(tempfile.mkdtemp(prefix=f"{folder.name}_repaired_", dir=folder.parent))
-    write_selection(repaired_folder, [], reviewing=True)
-    repaired, reviews = [], []
-    for index, (clip, (start, end)) in enumerate(zip(held, intervals), 1):
-        name = clip["file"]
-        print(f"  [{index}/{len(held)}] Repairing {name}", flush=True)
-        timed = export_clip(url, start, end, english_cues, gaming_stream, repaired_folder, name)
-        if timed is not None:
-            repaired.append(clip)
-            reviews.append((name, timed))
-    (repaired_folder / "UPLOAD_READY.json").write_text(json.dumps({
-        "source": {**source, "video_type": layout}, "shorts": repaired,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
-    write_clip_review(FFMPEG, repaired_folder, reviews)
-    print(f"Repaired {len(repaired)} of {len(held)} clips. Output folder: {repaired_folder}", flush=True)
+    protected = _saved_job_files(folder)
+    timed_cues = {}
+    with tempfile.TemporaryDirectory(prefix="_repair_", dir=folder) as temporary:
+        for index, (clip, (start, end)) in enumerate(zip(held, intervals), 1):
+            name = clip["file"]
+            if name in protected:
+                continue
+            print(f"  [{index}/{len(held)}] Repairing {name}", flush=True)
+            timed = export_clip(url, start, end, english_cues, gaming_stream, temporary, name)
+            if timed is None:
+                continue
+            original = folder / name
+            if original.exists():
+                backup = folder / "_before_editorial_edits"
+                backup.mkdir(exist_ok=True)
+                if not (backup / name).exists():
+                    shutil.copy2(original, backup / name)
+            (Path(temporary) / name).replace(original)
+            timed_cues[name] = timed
+    reviews = [(path.name, timed_cues.get(path.name, [])) for path in sorted(folder.glob("*.mp4"))]
+    write_clip_review(FFMPEG, folder, reviews, auto_edit=True, preserve_ready=True, protected=protected)
+    print(f"Reviewed the updated batch in {folder}", flush=True)
+
+
+def _saved_job_files(folder):
+    from publish_shorts import LOCAL, read_json
+
+    ledger = read_json(LOCAL / "jobs.json", {"jobs": {}})
+    job_paths = (Path(job["path"]) for job in ledger["jobs"].values())
+    return {path.name for path in job_paths if path.parent.resolve() == folder.resolve()}
 
 
 def main():
@@ -1943,6 +2022,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--review-folder", type=Path, help="Review existing MP4s without recutting the batch")
     mode.add_argument("--repair-folder", type=Path, help="Re-export and review held clips from a generated batch")
+    mode.add_argument("--auto-edit-folder", type=Path, help="Try tighter cuts for held clips and review the results")
     args = parser.parse_args()
 
     if args.repair_folder is not None:
@@ -1956,17 +2036,21 @@ def main():
             parser.exit(1, f"Repair stopped: {exc}\n")
         return
 
-    if args.review_folder is not None:
+    review_folder = args.review_folder or args.auto_edit_folder
+    if review_folder is not None:
         if args.url is not None or args.video_type is not None:
-            parser.error("--review-folder takes the place of the URL and --video-type.")
+            parser.error("A folder review takes the place of the URL and --video-type.")
         if not FFMPEG:
             parser.error("FFmpeg was not found. Install the project requirements.")
-        if not args.review_folder.is_dir():
-            parser.error("--review-folder must be an existing folder.")
-        clips = sorted(path for path in args.review_folder.iterdir() if path.is_file() and path.suffix.lower() == ".mp4")
+        if not review_folder.is_dir():
+            parser.error("Choose an existing folder to review.")
+        clips = sorted(path for path in review_folder.iterdir() if path.is_file() and path.suffix.lower() == ".mp4")
         if not clips:
-            parser.error("--review-folder contains no MP4 clips.")
-        report = write_clip_review(FFMPEG, args.review_folder, ((path.name, []) for path in clips))
+            parser.error("The review folder contains no MP4 clips.")
+        auto_edit = args.auto_edit_folder is not None
+        protected = _saved_job_files(review_folder) if auto_edit else set()
+        report = write_clip_review(FFMPEG, review_folder, ((path.name, []) for path in clips),
+                                   auto_edit=auto_edit, preserve_ready=auto_edit, protected=protected)
         print(f"Review saved to {report}")
         return
 

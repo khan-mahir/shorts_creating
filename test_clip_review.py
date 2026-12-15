@@ -11,6 +11,50 @@ from publish_shorts import clips_at
 
 
 class EditorialSelectionTests(unittest.TestCase):
+    def test_edit_loop_stops_on_plateau_and_caps_improving_cuts(self):
+        for scores, expected, attempts in [([65, 65], 65, 2), ([61, 62, 63, 64], 63, 3)]:
+            technical = clip_review.TechnicalReview(duration=45, score=100)
+            original = clip_review.ClipReview("clip.mp4", [], technical, score=60)
+            remaining = iter(scores)
+
+            def edit(ffmpeg, folder, item, window, references):
+                score = next(remaining)
+                if score <= item.score:
+                    return item
+                return clip_review.ClipReview(item.filename, [], technical, score=score)
+
+            with patch.object(clip_review, "_edit_window", return_value=(0, 30)), \
+                    patch.object(clip_review, "_try_editorial_cut", side_effect=edit) as cut:
+                result = clip_review._edit_until_ready("ffmpeg", Path("."), original, [])
+            self.assertEqual((result.verdict, result.score, cut.call_count), ("Ready", expected, attempts))
+
+    def test_sustained_gameplay_motion_keeps_distinct_activity_peaks(self):
+        frames = np.zeros((40, 12, 20), dtype=np.uint8)
+        for index in range(1, len(frames)):
+            frames[index] = frames[index - 1]
+            changed = 144 if 27 <= index <= 30 else 96
+            frames[index].flat[:changed] ^= 255
+        activity, _ = clip_review._activity(clip_review.TechnicalReview(frames=frames))
+        self.assertLess(np.median(activity), 0.85)
+        self.assertGreater(np.max(activity) - np.median(activity), 0.12)
+
+    def test_automatic_cut_uses_activity_and_preserves_subtitle_cues(self):
+        frames = np.empty((90, 8, 8), dtype=np.uint8)
+        technical = clip_review.TechnicalReview(duration=45, frames=frames)
+        item = clip_review.ClipReview("clip.mp4", [(8, 10, "Opening dialogue"), (33, 36, "Reaction")], technical)
+        activity = np.full(90, 0.1)
+        activity[22] = 0.9
+        activity[64] = 0.85
+        with patch.object(clip_review, "_activity", return_value=(activity, np.zeros(90, dtype=bool))):
+            window = clip_review._edit_window(item)
+        self.assertIsNotNone(window)
+        start, end = window
+        self.assertLessEqual(start, 11)
+        self.assertLess(11 - start, 5)
+        self.assertGreater(end, 32)
+        self.assertGreaterEqual(end - start, 20)
+        self.assertFalse(any(s < start < e or s < end < e for s, e, _ in item.cues))
+
     def test_only_passing_clips_without_edits_reach_uploader(self):
         passing = dict(hook=8, pacing=7, framing=7, payoff=8, reason="Clear action.")
         reviews = {

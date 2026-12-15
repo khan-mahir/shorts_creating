@@ -23,7 +23,7 @@ New clips use English titles, upload captions, and on-screen subtitles. The clip
 
 The clipper scans the whole video using a temporary low-resolution copy. It looks for action or a setup near the opening and a payoff near the end. Motion, audio peaks, spoken reactions, and captioned sounds such as laughter or gasps help it spot funny and surprising moments.
 
-The clipper scores candidate windows across the entire source and renders up to 10 of the strongest non-overlapping 45-second clips. A batch may be smaller if fewer moments pass the cutoff. If the preview is unavailable, the clipper looks for strong dialogue or captioned reactions. It can return an empty batch when there is too little evidence. The preview adds a download and analysis pass, especially for long streams. Final clips are rendered from higher-quality source segments.
+The clipper scores candidate windows across the entire source and renders up to 10 of the strongest non-overlapping 45-second clips. The clipper fills gaps with additional non-overlapping windows and retries missing slots twice. A batch may be smaller if the source is too short or exports repeatedly fail. If the preview is unavailable, the clipper looks for strong dialogue or captioned reactions. The preview adds a download and analysis pass, especially for long streams. Final clips are rendered from higher-quality source segments.
 
 The output folder also contains these files.
 
@@ -37,9 +37,11 @@ The output folder also contains these files.
 
 The fast review checks the finished MP4s for playback problems, audio peaks, a slow opening, and activity late in the clip. It also flags possible framing problems such as persistent dark borders, checks reading speed for newly rendered subtitles, and groups near-duplicate footage so the better cut appears ahead of the duplicate.
 
-The clipper automatically limits audio peaks and adjusts subtitle timing during rendering. It then reviews the exported files and selects the clips marked **Ready**. Select the batch in `publish_shorts.bat` to load those clips. The uploader asks you to confirm the posting schedule.
+The clipper automatically limits audio peaks and adjusts subtitle timing during rendering. During review, it tries a shorter cut when it can identify a stronger opening and later action. Each edit gets a fresh review. The clipper keeps improvements and stops on approval, a flat or falling score, no viable cut, or three edits. It marks the best usable version Ready and records fallback decisions in CLIP_REVIEW.txt. Invalid or duplicate exports remain excluded. The prior export is saved under `_before_editorial_edits`. Select the batch in `publish_shorts.bat` to load clips marked **Ready**. The uploader asks you to confirm the posting schedule.
 
-To apply these fixes to a previously generated batch, run `py -3.11 -B -X utf8 auto_clipper_cli.py --repair-folder "generated_shorts\your_batch"`. This uses the saved source timestamps and posting text, then reviews the repaired exports in a new folder. Clips already approved are excluded from the repair batch. Older batches default to the Gaming Stream layout. Pass `--video-type Stream` for a full-screen crop.
+To try editorial cuts on an existing batch, run `py -3.11 -B -X utf8 auto_clipper_cli.py --auto-edit-folder "generated_shorts\your_batch"`. Current approvals are retained for unchanged exports, and files tied to saved publishing jobs are protected from replacement.
+
+To apply these fixes to a previously generated batch, run `py -3.11 -B -X utf8 auto_clipper_cli.py --repair-folder "generated_shorts\your_batch"`. This uses the saved source timestamps and posting text, then reviews the repaired exports in the same batch folder. Clips already approved are excluded from the repair batch. Older batches default to the Gaming Stream layout. Pass `--video-type Stream` for a full-screen crop.
 
 Ollama is optional. To enable local subtitle translation and editorial review, install [Ollama for Windows](https://ollama.com/download/windows) and download the model once with `ollama pull qwen3-vl:2b-instruct`. The clipper starts the installed local service when needed. Qwen reviews borderline clips using sampled frames and available spoken captions. The images are kept in memory. If Ollama is unavailable or a verdict is inconclusive, the fast checks can still approve clear passes.
 
