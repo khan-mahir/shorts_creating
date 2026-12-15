@@ -1,3 +1,5 @@
 opencv-python
+numpy
 yt-dlp
 imageio-ffmpeg
+tzdata; platform_system == "Windows"

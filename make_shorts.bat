@@ -9,7 +9,8 @@ echo  - Format: 9:16 Vertical (1080x1920)
 echo  - Layout: Split-screen for gaming streams, full-screen crop for other videos
 echo  - Duration: 45 Seconds each
 echo  - ChatterMate API temporarily disabled
-echo  - Uses the local keyword-based clipper
+echo  - Ranks moments locally using video, audio and captions
+echo  - Scans the entire source and makes up to 10 strong clips
 echo ======================================================================
 echo.
 
@@ -27,7 +28,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-py -3.11 -c "import cv2, yt_dlp, imageio_ffmpeg" >nul 2>nul
+py -3.11 -c "import cv2, numpy, yt_dlp, imageio_ffmpeg" >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] Required Python packages are missing.
     echo Run: py -3.11 -m pip install -r requirements.txt
@@ -35,7 +36,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-py -3.11 -u "%~dp0auto_clipper_cli.py"
+py -3.11 -X utf8 -u "%~dp0auto_clipper_cli.py" %*
 if errorlevel 1 (
     echo [ERROR] The clipper failed. See the output above.
     pause
@@ -45,7 +46,7 @@ if errorlevel 1 (
 echo.
 echo ======================================================================
 echo Finished! Check the 'generated_shorts' folder.
-echo Copy per-app captions from UPLOAD_READY.txt
+echo Run publish_shorts.bat to review and schedule these clips
 echo Suggested times and scoreboard: POSTING_PLAN.txt
 echo ======================================================================
 pause
