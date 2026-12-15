@@ -265,6 +265,9 @@ def clips_at(path):
                  if item.is_file() and item.suffix.lower() == ".mp4"}
     approved = ready_selection(folder)
     if approved is not None:
+        if not approved:
+            report = folder / "CLIP_REVIEW.txt"
+            raise PublishError(f"The batch review marked 0 clips Ready. See {report} for the verdicts.")
         metadata = {item["file"].casefold(): item for item in saved}
         clips = []
         for name, revision in approved.items():
