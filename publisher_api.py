@@ -29,6 +29,12 @@ class PublishError(Exception):
 class APIError(PublishError):
     def __init__(self, status, payload):
         self.status = status
+        debug = payload.get("debug_info")
+        debug = debug if isinstance(debug, dict) else {}
+        self.retry_upload = debug.get("retriable") is True or (
+            debug.get("retriable") is not False and status == 400
+            and str(debug.get("message", "")).strip().rstrip(".").casefold() == "request processing failed"
+        )
         error = payload.get("error", {})
         self.code = error.get("code") if isinstance(error, dict) else None
         reason = error
@@ -59,6 +65,8 @@ def meta_upload_detail(payload, headers, token):
     error = error if isinstance(error, dict) else {}
     message = debug.get("message") or error.get("error_user_msg") or error.get("message")
     parts = []
+    if isinstance(debug.get("retriable"), bool):
+        parts.append(f"Meta retriable={debug['retriable']}")
     if isinstance(message, str):
         if token:
             message = message.replace(token, "[redacted]")

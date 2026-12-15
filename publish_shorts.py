@@ -642,6 +642,10 @@ def advance_instagram(api, job, state, save):
 
     container = state.get("container")
     if container:
+        retry_at = state.get("upload_retry_at")
+        if retry_at and datetime.now(UTC) < datetime.fromisoformat(retry_at):
+            return datetime.fromisoformat(retry_at)
+        state.pop("upload_retry_at", None)
         status = api.container_status(container)
         if status == "PUBLISHED":
             state["status"] = "published"
@@ -660,17 +664,34 @@ def advance_instagram(api, job, state, save):
         if status == "EXPIRED":
             state.pop("container", None)
             state.pop("uploaded_at", None)
+            state.pop("upload_failures", None)
             save()
             container = None
         elif status != "IN_PROGRESS":
             raise PublishError("Meta did not return a recognized Instagram Reel status.")
+        elif state.get("upload_failures", 0) > 3:
+            state.pop("upload_failures", None)
+            raise PublishError("Meta still reports IN_PROGRESS after three upload retries. Resume this batch later.")
 
     if not state.get("uploaded_at"):
         with original_file(job) as stream:
             if not container:
                 container = state["container"] = api.start_reel(job["instagram_caption"])
                 save()
-            api.upload_reel(container, stream, job["size"])
+            try:
+                api.upload_reel(container, stream, job["size"])
+            except APIError as error:
+                if not error.retry_upload and error.status not in {500, 502, 503, 504}:
+                    raise
+                failures = state.get("upload_failures", 0) + 1
+                delay = 60 * 2 ** (failures - 1) if failures <= 3 else 60
+                retry_at = datetime.now(UTC) + timedelta(seconds=delay)
+                action = f"before retry {failures}/3" if failures <= 3 else "for a final status check"
+                state.update(status="processing", upload_failures=failures,
+                             upload_retry_at=retry_at.isoformat(),
+                             detail=f"{error} Checking Meta again in {delay}s {action}.")
+                return retry_at
+        state.pop("upload_failures", None)
         state["uploaded_at"] = datetime.now(UTC).isoformat()
 
     now = datetime.now(UTC)
