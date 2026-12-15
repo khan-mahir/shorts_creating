@@ -1,4 +1,4 @@
-opencv-python
+opencv-python>=4.10,<5
 numpy
 yt-dlp
 imageio-ffmpeg

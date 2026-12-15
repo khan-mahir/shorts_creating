@@ -2,13 +2,20 @@
 title YouTube Shorts, Facebook Reels, and Instagram Reels Uploader
 cd /d "%~dp0"
 chcp 65001 >nul
-py -3.11 --version >nul 2>nul
+setlocal
+set "CLIP_PY=py"
+set "CLIP_VERSION=-3.11"
+if exist "%~dp0.venv\Scripts\python.exe" (
+    set "CLIP_PY=%~dp0.venv\Scripts\python.exe"
+    set "CLIP_VERSION="
+)
+"%CLIP_PY%" %CLIP_VERSION% -c "import sys; sys.exit(sys.version_info < (3, 11))" >nul 2>nul
 if errorlevel 1 (
-    echo Install Python 3.11 with the Windows Python Launcher enabled.
+    echo Python 3.11 is required. Follow the setup instructions in README.md.
     pause
     exit /b 1
 )
-py -3.11 -B -X utf8 -u "%~dp0publish_shorts.py"
+"%CLIP_PY%" %CLIP_VERSION% -B -X utf8 -u "%~dp0publish_shorts.py" %*
 if errorlevel 1 (
     pause
     exit /b 1

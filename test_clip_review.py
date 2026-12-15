@@ -11,6 +11,12 @@ from publish_shorts import clips_at
 
 
 class EditorialSelectionTests(unittest.TestCase):
+    def test_clipper_loads_both_face_detection_models(self):
+        from auto_clipper_cli import eye_cascade, face_cascade
+
+        self.assertFalse(face_cascade.empty())
+        self.assertFalse(eye_cascade.empty())
+
     def test_edit_loop_stops_on_plateau_and_caps_improving_cuts(self):
         for scores, expected, attempts in [([65, 65], 65, 2), ([61, 62, 63, 64], 63, 3)]:
             technical = clip_review.TechnicalReview(duration=45, score=100)

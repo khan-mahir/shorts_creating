@@ -14,29 +14,28 @@ echo  - Scans the entire source and makes up to 10 strong clips
 echo ======================================================================
 echo.
 
-where py >nul 2>nul
+chcp 65001 >nul
+setlocal
+set "CLIP_PY=py"
+set "CLIP_VERSION=-3.11"
+if exist "%~dp0.venv\Scripts\python.exe" (
+    set "CLIP_PY=%~dp0.venv\Scripts\python.exe"
+    set "CLIP_VERSION="
+)
+"%CLIP_PY%" %CLIP_VERSION% -c "import sys; sys.exit(sys.version_info < (3, 11))" >nul 2>nul
 if errorlevel 1 (
-    echo [ERROR] Python Launcher was not found. Install Python 3.11 and enable the Python Launcher.
+    echo Python 3.11 is required. Follow the setup instructions in README.md.
     pause
     exit /b 1
 )
 
-py -3.11 --version >nul 2>nul
+"%CLIP_PY%" %CLIP_VERSION% -B -c "import numpy, yt_dlp, imageio_ffmpeg; from cv2 import CascadeClassifier; from zoneinfo import ZoneInfo; ZoneInfo('Asia/Dhaka')"
 if errorlevel 1 (
-    echo [ERROR] Python 3.11 was not found. Install Python 3.11 ^(64-bit^) first.
+    echo Run the dependency installation step in README.md.
     pause
     exit /b 1
 )
-
-py -3.11 -c "import cv2, numpy, yt_dlp, imageio_ffmpeg" >nul 2>nul
-if errorlevel 1 (
-    echo [ERROR] Required Python packages are missing.
-    echo Run: py -3.11 -m pip install -r requirements.txt
-    pause
-    exit /b 1
-)
-
-py -3.11 -X utf8 -u "%~dp0auto_clipper_cli.py" %*
+"%CLIP_PY%" %CLIP_VERSION% -B -X utf8 -u "%~dp0auto_clipper_cli.py" %*
 if errorlevel 1 (
     echo [ERROR] The clipper failed. See the output above.
     pause

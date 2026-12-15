@@ -1,3 +1,10 @@
 /generated_shorts.zip
 /previous_exports_*/
 /generated_shorts/
+__pycache__/
+*.pyc
+.venv/
+.env
+client_secret*.json
+accounts.json
+jobs.json

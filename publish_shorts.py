@@ -1,4 +1,4 @@
-"""Interactive Windows launcher for scheduling Shorts and Reels."""
+"""Interactive launcher for scheduling Shorts and Reels."""
 
 import argparse
 import hashlib
@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from clip_selection import SELECTION_NAME, file_revision
 from publisher_api import (
-    APIError, Facebook, Instagram, INSTAGRAM_PERMISSIONS, META_PERMISSIONS, META_VERSION,
+    APIError, ConnectionFailure, Facebook, Instagram, INSTAGRAM_PERMISSIONS, META_PERMISSIONS, META_VERSION,
     PublishError, YouTube, google_consent, request,
 )
 
@@ -57,14 +57,16 @@ def save_json(path, data):
 
 @contextmanager
 def lock_workspace():
-    # Windows releases this lock if the terminal closes or the process crashes.
-    import msvcrt
-
-    LOCAL.mkdir(parents=True, exist_ok=True)
+    LOCAL.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (LOCAL / "uploader.lock").open("a+b") as lock:
         lock.seek(0)
         try:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise PublishError("The uploader is already open in another window.") from None
         yield
@@ -399,6 +401,9 @@ def show_preview(jobs, accounts):
                                      ("facebook", "caption", "Facebook caption"),
                                      ("instagram", "instagram_caption", "Instagram caption")):
             if platform in targets:
+                if platform == "instagram" and job.get("instagram_duplicate"):
+                    print("Instagram: skipped duplicate (already published or pending).")
+                    continue
                 print(f"{label}:\n{job[key]}")
     if "youtube" in targets:
         print(f"\nYouTube audience: {'Made for kids' if jobs[0]['made_for_kids'] else 'Not made for kids'}")
@@ -409,6 +414,26 @@ def show_preview(jobs, accounts):
 def job_key(job):
     identity = [job["checksum"], job["publish_at"], job["targets"]]
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def instagram_identity(job):
+    return job["targets"]["instagram"], job["checksum"]
+
+
+def instagram_owners(jobs):
+    """Prefer published jobs, then transfers closest to publication, then the earliest saved job."""
+    owners = {}
+    priority = {"published": 5, "publishing": 4, "ready": 3, "processing": 2, "queued": 1}
+    for job in jobs:
+        state = job["platforms"].get("instagram")
+        if not state or state["status"] in {"rejected", "duplicate", "dropped"}:
+            continue
+        identity = instagram_identity(job)
+        rank = (state["status"] == "published", bool(state.get("id")),
+                priority.get(state["status"], 0), bool(state.get("uploaded_at")))
+        if identity not in owners or rank > owners[identity][0]:
+            owners[identity] = rank, job
+    return {key: job for key, (_, job) in owners.items()}
 
 
 def create_batch(accounts, ledger):
@@ -443,15 +468,26 @@ def create_batch(accounts, ledger):
         interval = int(value)
     audience = "youtube" in selected and yes_or_no("Are these videos made for kids?")
     jobs = []
+    instagram_seen = set(instagram_owners(ledger["jobs"].values()))
     for index, (file, metadata) in enumerate(clips):
         date = input_time(file.name) if individual else start + timedelta(minutes=index * interval)
         job = load_clip(file, metadata)
         job.update(publish_at=date.astimezone(UTC).isoformat(), made_for_kids=audience,
                    targets={name: accounts[name]["id"] for name in selected})
+        if "instagram" in selected:
+            identity = instagram_identity(job)
+            if identity in instagram_seen:
+                if len(selected) == 1:
+                    print(f"Skipping {file.name}: already published or saved for Instagram. Use history to retry.")
+                    continue
+                job["instagram_duplicate"] = True
+            instagram_seen.add(identity)
         if not metadata:
             print(f"\nEnter upload text for {file.name}.")
             edit(job)
         jobs.append(job)
+    if not jobs:
+        return None
     while True:
         show_preview(jobs, accounts)
         choice = input("Enter a clip number to edit, S to schedule this batch, or Enter to cancel: ").strip().lower()
@@ -489,6 +525,8 @@ def create_batch(accounts, ledger):
                     if existing["targets"].items() & job["targets"].items():
                         raise PublishError("This video and time already have a job for one of the selected destinations. Choose only new destinations or open the saved batch.")
             job["platforms"] = {name: {"status": "queued"} for name in selected}
+            if job.pop("instagram_duplicate", False):
+                job["platforms"]["instagram"] = {"status": "duplicate", "detail": "Already published or saved for this Instagram account."}
         pending_jobs[key] = job
     ledger["jobs"].update(pending_jobs)
     label = f"{datetime.now(DHAKA):%Y-%m-%d %H:%M} | {len(pending_jobs)} clip(s) | {path.name}"
@@ -634,7 +672,75 @@ def facebook_status(api, job, state, save):
     facebook_snapshot(api, job, state, api.video(state["id"]))
 
 
+def limit_failure(detail):
+    return bool(re.search(
+        r"\b(?:uploadLimitExceeded|quotaExceeded|dailyLimitExceeded|rateLimitExceeded|"
+        r"userRateLimitExceeded|2207042)\b|HTTP 429\b|HTTP \d+ \((?:4|17|32|613)\)",
+        detail, re.IGNORECASE,
+    ))
+
+
+def temporary_failure(error):
+    return isinstance(error, ConnectionFailure) or (
+        isinstance(error, APIError) and (
+            error.transient or error.retry_upload or error.status in {408, 500, 502, 503, 504}
+            or error.code in {1, 2}
+        )
+    )
+
+
+def drop_saved_limits(ledger):
+    changed = False
+    for job in ledger["jobs"].values():
+        for state in job["platforms"].values():
+            if state["status"] == "error" and limit_failure(state.get("detail") or ""):
+                state["status"] = "dropped"
+                changed = True
+    return changed
+
+
 def advance_instagram(api, job, state, save):
+    retry_at = state.get("container_retry_at")
+    if retry_at and datetime.now(UTC) < datetime.fromisoformat(retry_at):
+        return datetime.fromisoformat(retry_at)
+    state.pop("container_retry_at", None)
+    try:
+        return _advance_instagram(api, job, state, save)
+    except PublishError as error:
+        if limit_failure(str(error)):
+            state.update(status="dropped", detail=str(error))
+            save()
+            return None
+        if isinstance(error, APIError) and "2207032" in (str(error.subcode), str(error.code)):
+            return _retry_instagram_container(state, save)
+        count = state.get("api_retries", 0)
+        if not temporary_failure(error) or count >= 3 or state.get("upload_failures"):
+            raise
+        delay = 60 * 2 ** count
+        retry_at = datetime.now(UTC) + timedelta(seconds=delay)
+        state.update(status="processing", api_retries=count + 1, container_retry_at=retry_at.isoformat(),
+                     detail=f"{error} Checking Instagram again in {delay}s.")
+        save()
+        return retry_at
+
+
+def _retry_instagram_container(state, save):
+    attempts = state.get("container_retries", 0)
+    if attempts >= 3:
+        state.update(status="rejected", detail="Instagram error 2207032 persisted after three container retries.")
+        save()
+        return None
+    delay = 60 * 2 ** attempts
+    retry_at = datetime.now(UTC) + timedelta(seconds=delay)
+    for field in ("container", "uploaded_at", "upload_failures", "upload_retry_at"):
+        state.pop(field, None)
+    state.update(status="processing", container_retries=attempts + 1, container_retry_at=retry_at.isoformat(),
+                 detail=f"Instagram error 2207032. Creating a fresh container in {delay}s (retry {attempts + 1}/3).")
+    save()
+    return retry_at
+
+
+def _advance_instagram(api, job, state, save):
     publish_at = datetime.fromisoformat(job["publish_at"])
     prepare_at = publish_at - timedelta(minutes=10)
     if datetime.now(UTC) < prepare_at:
@@ -658,6 +764,8 @@ def advance_instagram(api, job, state, save):
             save()
             state.update(id=api.publish_reel(container), status="published")
             return None
+        if status == "ERROR_2207032":
+            return _retry_instagram_container(state, save)
         if status == "ERROR":
             state.update(status="rejected", detail="Meta reported an Instagram Reel processing error.")
             return None
@@ -681,6 +789,8 @@ def advance_instagram(api, job, state, save):
             try:
                 api.upload_reel(container, stream, job["size"])
             except APIError as error:
+                if limit_failure(str(error)) or "2207032" in (str(error.subcode), str(error.code)):
+                    raise
                 if not error.retry_upload and error.status not in {500, 502, 503, 504}:
                     raise
                 failures = state.get("upload_failures", 0) + 1
@@ -701,9 +811,21 @@ def advance_instagram(api, job, state, save):
     return now + timedelta(minutes=1)
 
 
-def run_instagram_queue(jobs, accounts, save):
+def run_instagram_queue(jobs, accounts, save, *, history_jobs=None):
+    jobs = list(jobs)
+    owners = instagram_owners(jobs if history_jobs is None else history_jobs)
     pending = [job for job in jobs if "instagram" in job["targets"] and
-               job["platforms"]["instagram"]["status"] not in {"published", "rejected"}]
+               job["platforms"]["instagram"]["status"] not in {"published", "rejected", "duplicate", "dropped"}]
+    unique = []
+    seen = set()
+    for job in pending:
+        key = instagram_identity(job)
+        if owners.get(key) is not job or key in seen:
+            print(f"Skipping {Path(job['path']).name}: another Instagram job already covers this clip.")
+            continue
+        seen.add(key)
+        unique.append(job)
+    pending = unique
     if not pending:
         print("There are no pending Instagram Reels.")
         return
@@ -798,24 +920,37 @@ def run_batch(jobs, accounts, save, selected, submit, wait_seconds=60):
 
     def operate(operation, platform, job, state):
         state.pop("detail", None)
-        try:
-            operation(clients[platform], job, state, save)
-        except (OSError, PublishError) as error:
-            if state["status"] not in COMPLETE:
+        for attempt in range(4):
+            try:
+                operation(clients[platform], job, state, save)
+                break
+            except (OSError, PublishError) as error:
+                state["detail"] = str(error)
+                if state["status"] in COMPLETE:
+                    break
+                if limit_failure(str(error)):
+                    state["status"] = "dropped"
+                    break
                 state["status"] = "error"
-            state["detail"] = str(error)
+                if not submit or attempt == 3 or not temporary_failure(error):
+                    break
+                delay = 5 * 2 ** attempt
+                print(f"{PLATFORMS[platform]}: {error} Retrying in {delay}s ({attempt + 1}/3).", flush=True)
+                save()
+                time.sleep(delay)
+                state.pop("detail", None)
         save()
 
     if submit:
         for job in jobs:
             for platform in clients:
                 state = job["platforms"][platform]
-                if state["status"] not in COMPLETE | {"rejected"}:
+                if state["status"] not in COMPLETE | {"rejected", "dropped", "duplicate"}:
                     print(f"Sending {Path(job['path']).name} to {PLATFORMS[platform]}...", flush=True)
                     operate(SUBMIT[platform], platform, job, state)
 
     pending = [(platform, job, job["platforms"][platform]) for job in jobs for platform in clients
-               if job["platforms"][platform].get("id") and job["platforms"][platform]["status"] != "rejected"
+               if job["platforms"][platform].get("id") and job["platforms"][platform]["status"] not in {"rejected", "dropped"}
                and (not submit or job["platforms"][platform]["status"] not in COMPLETE | {"error"})]
     deadline = time.monotonic() + wait_seconds
     if pending:
@@ -834,47 +969,76 @@ def run_batch(jobs, accounts, save, selected, submit, wait_seconds=60):
     show_status(jobs)
 
 
+def failed_batches(ledger):
+    jobs = ledger["jobs"]
+    owners = instagram_owners(jobs.values())
+    covered = {(job["checksum"], platform, job["targets"][platform])
+               for job in jobs.values() for platform, state in job["platforms"].items()
+               if state["status"] in COMPLETE}
+    batches = []
+    for batch in reversed(ledger["batches"]):
+        failures = []
+        for key in batch["jobs"]:
+            job = jobs[key]
+            platforms = {}
+            for name, state in job["platforms"].items():
+                identity = (job["checksum"], name, job["targets"][name])
+                if identity in covered or state["status"] not in {"error", "unverified"}:
+                    continue
+                if name == "instagram" and owners.get(instagram_identity(job)) is not job:
+                    continue
+                covered.add(identity)
+                platforms[name] = state
+            if platforms:
+                failures.append((job, platforms))
+        if failures:
+            batches.append((batch["label"], failures))
+    return batches
+
+
 def history(accounts, ledger, save):
-    batches = ledger["batches"][::-1]
+    batches = failed_batches(ledger)
     if not batches:
-        print("There are no saved batches yet.")
+        print("No failed uploads need a retry.")
         return
-    batch = choose(batches, [item["label"] for item in batches], "Choose a saved batch")
+    labels = [f"{label} | {len(failures)} needing attention" for label, failures in batches]
+    batch = choose(batches, labels, "Choose a saved batch")
     if batch is None:
         return
-    jobs = [ledger["jobs"][key] for key in batch["jobs"]]
-    show_status(jobs)
-    remote = tuple(name for name in REMOTE_PLATFORMS if name in jobs[0]["targets"])
-    actions = []
-    labels = []
+    _, failures = batch
+    show_status([dict(job, platforms=states) for job, states in failures])
+    remote = tuple(name for name in REMOTE_PLATFORMS if any(name in states for _, states in failures))
+    actions, labels = [], []
     if remote:
         actions = ["check", *remote]
         labels = ["Refresh remote status", *(f"Retry {PLATFORMS[name]}" for name in remote)]
         if len(remote) > 1:
             actions.append("both")
             labels.append("Retry YouTube and Facebook")
-    if "instagram" in jobs[0]["targets"]:
+    instagram = [job for job, states in failures if "instagram" in states]
+    if instagram:
         actions.append("instagram")
-        labels.append("Run Instagram queue for this batch (includes overdue Reels)")
+        labels.append("Retry failed Instagram Reels in this batch (includes overdue Reels)")
     action = choose(actions, labels, "Choose an action")
     if action == "instagram":
-        run_instagram_queue(jobs, accounts, save)
+        run_instagram_queue(instagram, accounts, save, history_jobs=ledger["jobs"].values())
         return
-    if action:
-        selected = remote if action in {"both", "check"} else (action,)
-        # A refresh only reads platform status. Retrying may send files or finalize a schedule.
-        if action == "check":
-            run_batch(jobs, accounts, save, selected, submit=False, wait_seconds=0)
-        else:
-            if len(jobs) > 1:
-                subset = choose([jobs] + [[job] for job in jobs],
-                                ["All clips needing a retry"] + [Path(job["path"]).name for job in jobs],
-                                "Choose which clips to retry")
-                if subset is None:
-                    return
-                jobs = subset
-            if confirm(f"Retry saved jobs for {', '.join(PLATFORMS[p] for p in selected)} at their saved times?"):
-                run_batch(jobs, accounts, save, selected, submit=True)
+    if action is None:
+        return
+    selected = remote if action in {"both", "check"} else (action,)
+    subset = [(job, states) for job, states in failures if any(name in states for name in selected)]
+    if action != "check":
+        if len(subset) > 1:
+            subset = choose([subset] + [[entry] for entry in subset],
+                            ["All clips needing a retry"] + [Path(job["path"]).name for job, _ in subset],
+                            "Choose which clips to retry")
+        if not subset or not confirm("Retry the failed uploads at their saved times?"):
+            return
+    for name in selected:
+        jobs = [dict(job, platforms={name: states[name]}) for job, states in subset if name in states]
+        if jobs:
+            run_batch(jobs, accounts, save, [name], submit=action != "check",
+                      wait_seconds=0 if action == "check" else 60)
 
 
 def diagnose_instagram_upload(path):
@@ -889,6 +1053,8 @@ def diagnose_instagram_upload(path):
         if not matches:
             raise PublishError("No saved Instagram job matches this MP4.")
         job = max(matches, key=lambda item: item["publish_at"])
+        if instagram_owners(jobs).get(instagram_identity(job)) is not job:
+            raise PublishError("Another Instagram job already covers this clip. Check the saved batch history.")
         state = job["platforms"]["instagram"]
         container = state.get("container")
         if state["status"] != "error" or not container or state.get("uploaded_at"):
@@ -920,6 +1086,9 @@ def main():
         def save():
             save_json(ledger_path, ledger)
 
+        if drop_saved_limits(ledger):
+            save()
+
         while True:
             print("\nSHORTS UPLOADER")
             options = ["Schedule a clip or folder", "Saved batches, status, and retry",
@@ -939,7 +1108,7 @@ def main():
                         if remote:
                             run_batch(jobs, accounts, save, remote, submit=True)
                         if "instagram" in targets:
-                            run_instagram_queue(jobs, accounts, save)
+                            run_instagram_queue(jobs, accounts, save, history_jobs=ledger["jobs"].values())
                 elif action == 2:
                     history(accounts, ledger, save)
                 elif action == 3:

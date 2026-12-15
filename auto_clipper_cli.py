@@ -44,19 +44,20 @@ def _find_ffmpeg():
     except ImportError:
         return shutil.which("ffmpeg")
 
-    bundled_ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    try:
+        bundled_ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    except RuntimeError:
+        return shutil.which("ffmpeg")
     if os.path.isfile(bundled_ffmpeg):
-        return bundled_ffmpeg
+        return os.path.abspath(bundled_ffmpeg)
     return shutil.which("ffmpeg")
 
 
 def _find_ytdlp():
-    candidates = [shutil.which("yt-dlp")]
+    executable = "yt-dlp.exe" if os.name == "nt" else "yt-dlp"
     python_dir = os.path.dirname(sys.executable)
-    candidates.extend((
-        os.path.join(python_dir, "yt-dlp.exe"),
-        os.path.join(python_dir, "Scripts", "yt-dlp.exe"),
-    ))
+    candidates = (os.path.join(python_dir, executable),
+                  os.path.join(python_dir, "Scripts", executable), shutil.which("yt-dlp"))
     for candidate in candidates:
         if candidate and os.path.isfile(candidate):
             return candidate
@@ -1484,7 +1485,7 @@ def _run_render(command, work_dir, clip_duration, stall_seconds=120):
             progress_path.open(encoding="ascii", errors="replace") as progress_input, \
             tempfile.TemporaryFile(mode="w+b") as error_output:
         with subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stdout=progress_output, stderr=error_output,
+            command, cwd=work_dir, stdin=subprocess.DEVNULL, stdout=progress_output, stderr=error_output,
         ) as process:
             last_advance = time.monotonic()
             last_report = last_advance
@@ -1526,12 +1527,12 @@ def _run_render(command, work_dir, clip_duration, stall_seconds=120):
 
 def render_short(source, filter_graph, final_mp4, work_dir, clip_duration):
     """Render locally and publish the MP4 only after FFmpeg finishes successfully."""
-    pending_mp4 = Path(work_dir) / "render.mp4"
+    pending_mp4 = Path(work_dir).resolve() / "render.mp4"
     for threads in ([], ["-threads", "1"]):
         command = [
             FFMPEG, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
             "-nostats", "-progress", "pipe:1", "-filter_complex_threads", "1",
-            *threads, "-i", source,
+            *threads, "-i", os.path.abspath(source),
             "-filter_complex", filter_graph,
             "-map", "[vout]", "-map", "0:a",
             "-c:v", "libx264", "-preset", "fast", "-crf", "22", *threads,
@@ -1565,9 +1566,6 @@ def export_clip(url, st, en, english_cues, gaming_stream, out_dir, filename):
         # Generate ASS subtitles
         timed_subtitles = generate_ass(english_cues, st, en, ass_temp)
 
-        # Escape paths for ffmpeg
-        ass_esc = os.path.abspath(ass_temp).replace("\\", "/").replace(":", r"\:")
-
         if gaming_stream:
             print("         Analyzing gameplay framing and facecam...", flush=True)
             layout = analyze_vertical_layout(actual_raw)
@@ -1587,7 +1585,8 @@ def export_clip(url, st, en, english_cues, gaming_stream, out_dir, filename):
                 "crop=1080:1920,setsar=1[framed]"
             )
             layout_status = "Full-screen crop"
-        filter_graph = f"{layout_filters}; [framed]subtitles='{ass_esc}'[vout]"
+        # A relative filter path also works in folders containing apostrophes.
+        filter_graph = f"{layout_filters}; [framed]subtitles=captions.ass[vout]"
 
         print("         Encoding vertical MP4...", flush=True)
         render_error = render_short(actual_raw, filter_graph, final_mp4, work_dir, en - st)

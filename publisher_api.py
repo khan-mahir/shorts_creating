@@ -26,6 +26,10 @@ class PublishError(Exception):
     pass
 
 
+class ConnectionFailure(PublishError):
+    pass
+
+
 class APIError(PublishError):
     def __init__(self, status, payload):
         self.status = status
@@ -36,7 +40,9 @@ class APIError(PublishError):
             and str(debug.get("message", "")).strip().rstrip(".").casefold() == "request processing failed"
         )
         error = payload.get("error", {})
+        self.subcode = error.get("error_subcode") if isinstance(error, dict) else None
         self.code = error.get("code") if isinstance(error, dict) else None
+        self.transient = isinstance(error, dict) and error.get("is_transient") is True
         reason = error
         if isinstance(error, dict):
             details = error.get("errors") or []
@@ -114,7 +120,7 @@ def request(url, *, method="GET", query=None, form=None, body=None, headers=None
                 raise error
             return response.code, response.headers, payload
     except (URLError, OSError) as error:
-        raise PublishError(f"The API connection failed ({type(error).__name__}).") from None
+        raise ConnectionFailure(f"The API connection failed ({type(error).__name__}).") from None
 
 
 def upload_url(url, host):
@@ -341,7 +347,11 @@ class Instagram(Facebook):
                                + (f" {detail}" if detail else ""))
 
     def container_status(self, container):
-        return self.graph(container, query={"fields": "status_code"}).get("status_code")
+        data = self.graph(container, query={"fields": "status_code,status"})
+        status = data.get("status_code")
+        if status == "ERROR" and re.search(r"\b2207032\b", str(data.get("status", ""))):
+            return "ERROR_2207032"
+        return status
 
     def publish_reel(self, container):
         result = self.graph(f"{self.credentials['id']}/media_publish", form={"creation_id": container})
