@@ -23,13 +23,15 @@ New clips use English titles, upload captions, and on-screen subtitles. The clip
 
 The clipper scans the whole video using a temporary low-resolution copy. It looks for action or a setup near the opening and a payoff near the end. Motion, audio peaks, spoken reactions, and captioned sounds such as laughter or gasps help it spot funny and surprising moments.
 
-The clipper scores candidate windows across the entire source and renders up to 10 of the strongest non-overlapping 45-second clips. The clipper fills gaps with additional non-overlapping windows and retries missing slots twice. A batch may be smaller if the source is too short or exports repeatedly fail. If the preview is unavailable, the clipper looks for strong dialogue or captioned reactions. The preview adds a download and analysis pass, especially for long streams. Final clips are rendered from higher-quality source segments.
+The clipper scans the entire source using a temporary low-resolution preview, audio peaks and available captions. If the preview fails, it scores dialogue and captioned reactions across the full timeline. It finishes scoring before downloading any high-quality segment, then chooses the highest-scoring combination of up to two distinct, non-overlapping 45-46 second windows. Both can come from late in the video.
+
+Each winner gets one export attempt. Insufficient qualifying moments, failed exports or review rejections can leave one or zero clips. The console reports each shortfall. There are no retries, replacements or reserve videos. Only approved MP4s and their upload metadata remain. The review report can also describe rejected attempts.
 
 The output folder also contains these files.
 
 - `UPLOAD_READY.txt` — copy-ready captions per app (YouTube, TikTok, Instagram, X, Facebook/Threads, LinkedIn), encore caption options, and YouTube tags.
 - `UPLOAD_READY.json` — the same details in structured form.
-- `POSTING_PLAN.txt` — suggested post times (generic defaults), Instagram trial-reel reminder, a 48-hour scoreboard table to fill in by hand, and encore notes.
+- `POSTING_PLAN.txt` — suggested post times (generic defaults), Instagram trial-reel reminder, a 24- and 72-hour scoreboard table to fill in by hand, and encore notes.
 - `CLIP_REVIEW.txt` — ranked review of the rendered clips. Each clip gets a **Ready**, **Needs an edit**, or **Skip** verdict with a reason and a suggested edit when there is an issue.
 - `CLIP_SELECTION.json` — the automatic Ready list used by the uploader.
 
@@ -37,7 +39,9 @@ The output folder also contains these files.
 
 The fast review checks the finished MP4s for playback problems, audio peaks, a slow opening, and activity late in the clip. It also flags possible framing problems such as persistent dark borders, checks reading speed for newly rendered subtitles, and groups near-duplicate footage so the better cut appears ahead of the duplicate.
 
-The clipper automatically limits audio peaks and adjusts subtitle timing during rendering. During review, it tries a shorter cut when it can identify a stronger opening and later action. Each edit gets a fresh review. The clipper keeps improvements and stops on approval, a flat or falling score, no viable cut, or three edits. It marks the best usable version Ready and records fallback decisions in CLIP_REVIEW.txt. Invalid or duplicate exports remain excluded. The prior export is saved under `_before_editorial_edits`. Select the batch in `publish_shorts.bat` to load clips marked **Ready**. The uploader asks you to confirm the posting schedule.
+The clipper automatically limits audio peaks and adjusts subtitle timing during rendering. New gaming batches retain full length and use the source facecam when detected. A two-second hook and highlighted words use available captions. The edit can remove a short silence in sync, zoom on a loud moment and blend back to the opening frame. No commentary is added. See TOP_2.txt for the approved picks.
+
+In explicit auto-edit mode, it tries a shorter cut when it can identify a stronger opening and later action. Each edit gets a fresh review. The clipper keeps improvements and stops on approval, a flat or falling score, no viable cut, or three edits. It marks the best usable version Ready and records fallback decisions in CLIP_REVIEW.txt. Invalid or duplicate exports remain excluded. The prior export is saved under `_before_editorial_edits`. Select the batch in `publish_shorts.bat` to load up to two current **Ready** clips. The uploader asks you to confirm the posting schedule.
 
 To try editorial cuts on an existing batch, run `py -3.11 -B -X utf8 auto_clipper_cli.py --auto-edit-folder "generated_shorts\your_batch"`. Current approvals are retained for unchanged exports, and files tied to saved publishing jobs are protected from replacement.
 
@@ -71,7 +75,7 @@ Clip Drop's ideas are in the local files (native captions, staggered times, scor
 
 The generated videos and upload metadata are saved under `generated_shorts/<channel>_<video>/`. If you process the same source again, the clipper creates a numbered folder so you can review the new batch on its own.
 
-Each generated Short is a ready-to-upload **1080×1920 MP4** (typically 45 seconds).
+Each generated Short is a ready-to-upload **1080×1920 MP4** (45–46 seconds for new batches).
 
 ## Schedule YouTube Shorts, Facebook Reels, and Instagram Reels
 
@@ -91,8 +95,10 @@ If Meta's Page list is empty, open **Accounts → Pages** in Meta Business Suite
 
 1. Choose **Schedule a clip or folder** and, if multiple accounts are connected, choose the destinations. Pick a generated folder or enter the path to an MP4 or folder. To add Instagram for clips already scheduled elsewhere, select **Instagram** by itself.
 2. Enter a publish time in Dhaka time using `YYYY-MM-DD HH:MM`. For a batch, provide separate times or a gap in minutes. Leave the gap blank for one clip per day, or enter `0` for a shared time. Leave extra time for large batches to upload before the first scheduled post.
-3. For reviewed batches, the uploader loads the Ready clips in their ranked order. It uses `UPLOAD_READY.json` for titles and captions. For MP4s without metadata, enter your own text. Review the destination accounts and preview, enter a clip number to make edits, and press **S** to submit.
+3. For reviewed batches, the uploader ranks current Ready clips by review order and opening activity and loads up to two. Folder selection requires completed review. For optional Asia/Dhaka trials choose one platform at a time. YouTube uses 14:00 and 21:00, Facebook 16:00 and 22:00, and Instagram 13:00 and 21:00. It uses `UPLOAD_READY.json` for titles and captions. For MP4s without metadata, enter your own text. Review the destination accounts and preview, enter a clip number to make edits, and press **S** to submit.
 4. For **YouTube and Facebook**, **Scheduled** means the API confirmed a schedule and the video processed. You can refresh an **Unverified** status through **Saved batches, status, and retry** or check YouTube Studio or Meta Business Suite.
 5. For **Instagram**, the uploader saves the jobs locally and starts the queue. It begins preparing each Reel about 10 minutes before its publish time and sends the publish request when the Reel is ready and due. Keep the uploader window open, the PC awake, and the MP4s available. Press **Ctrl+C** to return to the menu. Choose **Run Instagram queue** to resume saved Instagram jobs, including any that became overdue while the queue was stopped. A Reel marked **Published** was confirmed by Meta.
+
+If Instagram returns a transfer processing error, leave the queue running. It checks the existing upload once a minute for five minutes. It can start up to three replacement sessions for unconfirmed transfers, expired sessions, or error 2207032. If retries run out, check your Instagram profile before retrying the affected batch. To avoid publishing unrelated overdue clips, use **Saved batches, status, and retry**, select the batch, then choose **Retry failed Instagram Reels in this batch**.
 
 **Saved batches, status, and retry** lists unresolved errors and unverified jobs by destination. The uploader retries temporary transfer failures up to three times. It drops recognized quota or upload-limit failures from retry processing for that destination. Instagram checks the local history for identical files on the same account and can recreate a failed container after error 2207032. Keep the original MP4 available until uploads finish. If a YouTube session expires after a transfer attempt, check YouTube Studio before creating a new job.

@@ -7,17 +7,23 @@ echo       YOUTUBE SHORTS AUTO-CLIPPER
 echo ======================================================================
 echo  - Format: 9:16 Vertical (1080x1920)
 echo  - Layout: Split-screen for gaming streams, full-screen crop for other videos
-echo  - Duration: 45 Seconds each
+echo  - Duration: 45-46 seconds each
 echo  - ChatterMate API temporarily disabled
 echo  - Ranks moments locally using video, audio and captions
-echo  - Scans the entire source and makes up to 10 strong clips
+echo  - Scores the entire source first, then exports only the best two non-overlapping clips
 echo ======================================================================
 echo.
 
 chcp 65001 >nul
 setlocal
+cd /d "%~dp0"
 set "CLIP_PY=py"
 set "CLIP_VERSION=-3.11"
+if exist "%USERPROFILE%\AppData\Local\Programs\Python\Python311\python.exe" (
+    set "CLIP_PY=%USERPROFILE%\AppData\Local\Programs\Python\Python311\python.exe"
+    set "CLIP_VERSION="
+)
+echo One attempt per winner. Only approved clips are saved. See TOP_2.txt.
 if exist "%~dp0.venv\Scripts\python.exe" (
     set "CLIP_PY=%~dp0.venv\Scripts\python.exe"
     set "CLIP_VERSION="

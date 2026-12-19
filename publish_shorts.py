@@ -283,8 +283,14 @@ def clips_at(path):
                 continue
         if not clips:
             raise PublishError("No current MP4s are approved for scheduling. Review edited or replaced clips again.")
+        if single is None:
+            from shortlist import picks
+            current = {file.name: (file, data) for file, data in clips}
+            return [current[name] for name in picks(folder, list(current))]
         return clips
 
+    if single is None:
+        raise PublishError("Review the folder before choosing the top two.")
     clips = []
     for item in saved:
         name = item["file"].casefold()
@@ -458,10 +464,18 @@ def create_batch(accounts, ledger):
             return None
         path = Path(raw_path).expanduser().resolve()
     clips = clips_at(path)
-    individual = len(clips) > 1 and confirm("Enter a separate publish time for each clip?")
-    start = None if individual else input_time("First publish time")
+    from editorial import HOURS, slot
+    trial = False
+    if len(selected) == 1:
+        first, second = HOURS[selected[0]]
+        trial = confirm(f"Use Dhaka trial slots at {first}:00 and {second}:00?")
+    else:
+        print("Select one platform at a time to use its Dhaka trial slots.")
+    anchor = datetime.now(DHAKA)
+    individual = not trial and len(clips) > 1 and confirm("Enter a separate publish time for each clip?")
+    start = None if individual or trial else input_time("First publish time")
     interval = 0
-    if len(clips) > 1 and not individual:
+    if len(clips) > 1 and not individual and not trial:
         value = input("Minutes between clips [1440 for one per day, 0 for the same time]: ").strip() or "1440"
         if not value.isdecimal():
             raise PublishError("Enter a nonnegative number of minutes.")
@@ -470,8 +484,13 @@ def create_batch(accounts, ledger):
     jobs = []
     instagram_seen = set(instagram_owners(ledger["jobs"].values()))
     for index, (file, metadata) in enumerate(clips):
-        date = input_time(file.name) if individual else start + timedelta(minutes=index * interval)
+        if trial:
+            date = slot(anchor, selected[0], index)
+        else:
+            date = input_time(file.name) if individual else start + timedelta(minutes=index * interval)
         job = load_clip(file, metadata)
+        if any(other["checksum"] == job["checksum"] for other in jobs):
+            raise PublishError("The selected clips contain identical video content. Review the folder again.")
         job.update(publish_at=date.astimezone(UTC).isoformat(), made_for_kids=audience,
                    targets={name: accounts[name]["id"] for name in selected})
         if "instagram" in selected:
@@ -724,18 +743,19 @@ def advance_instagram(api, job, state, save):
         return retry_at
 
 
-def _retry_instagram_container(state, save):
+def _retry_instagram_container(state, save, reason="Instagram error 2207032"):
     attempts = state.get("container_retries", 0)
     if attempts >= 3:
-        state.update(status="rejected", detail="Instagram error 2207032 persisted after three container retries.")
+        state.pop("container_retries", None)
+        state.update(status="error", detail=f"{reason} persisted after three container retries. Check Instagram before retrying.")
         save()
         return None
     delay = 60 * 2 ** attempts
     retry_at = datetime.now(UTC) + timedelta(seconds=delay)
-    for field in ("container", "uploaded_at", "upload_failures", "upload_retry_at"):
+    for field in ("container", "uploaded_at", "upload_failures", "upload_retry_at", "verify_until", "publish_rechecked"):
         state.pop(field, None)
     state.update(status="processing", container_retries=attempts + 1, container_retry_at=retry_at.isoformat(),
-                 detail=f"Instagram error 2207032. Creating a fresh container in {delay}s (retry {attempts + 1}/3).")
+                 detail=f"{reason}. Creating a fresh container in {delay}s (retry {attempts + 1}/3).")
     save()
     return retry_at
 
@@ -752,6 +772,10 @@ def _advance_instagram(api, job, state, save):
         if retry_at and datetime.now(UTC) < datetime.fromisoformat(retry_at):
             return datetime.fromisoformat(retry_at)
         state.pop("upload_retry_at", None)
+        # Older jobs may have lost the transfer response before saving uploaded_at.
+        if not state.get("uploaded_at") and not state.get("verify_until"):
+            state["verify_until"] = (datetime.now(UTC) + timedelta(minutes=5)).isoformat()
+            save()
         status = api.container_status(container)
         if status == "PUBLISHED":
             state["status"] = "published"
@@ -762,7 +786,15 @@ def _advance_instagram(api, job, state, save):
                 return publish_at
             state.update(status="publishing")
             save()
-            state.update(id=api.publish_reel(container), status="published")
+            try:
+                media_id = api.publish_reel(container)
+            except APIError as error:
+                if str(error.subcode or error.code) not in {"33", "2207050"} or state.get("publish_rechecked"):
+                    raise
+                state.update(status="processing", publish_rechecked=True,
+                             detail=f"{error} Checking publication status in 60s.")
+                return datetime.now(UTC) + timedelta(minutes=1)
+            state.update(id=media_id, status="published")
             return None
         if status == "ERROR_2207032":
             return _retry_instagram_container(state, save)
@@ -770,39 +802,39 @@ def _advance_instagram(api, job, state, save):
             state.update(status="rejected", detail="Meta reported an Instagram Reel processing error.")
             return None
         if status == "EXPIRED":
-            state.pop("container", None)
-            state.pop("uploaded_at", None)
-            state.pop("upload_failures", None)
-            save()
-            container = None
-        elif status != "IN_PROGRESS":
+            return _retry_instagram_container(state, save, "Instagram session expired")
+        if status != "IN_PROGRESS":
             raise PublishError("Meta did not return a recognized Instagram Reel status.")
-        elif state.get("upload_failures", 0) > 3:
-            state.pop("upload_failures", None)
-            raise PublishError("Meta still reports IN_PROGRESS after three upload retries. Resume this batch later.")
+        if not state.get("uploaded_at"):
+            now = datetime.now(UTC)
+            if now >= datetime.fromisoformat(state["verify_until"]):
+                return _retry_instagram_container(state, save, "Instagram transfer unconfirmed after five minutes")
+            state.update(status="processing", detail="Waiting for Instagram to confirm the transfer.")
+            return now + timedelta(minutes=1)
 
-    if not state.get("uploaded_at"):
+    if not container:
         with original_file(job) as stream:
-            if not container:
-                container = state["container"] = api.start_reel(job["instagram_caption"])
-                save()
+            container = state["container"] = api.start_reel(job["instagram_caption"])
+            # Save before sending bytes so an interruption cannot trigger a blind resend.
+            state["verify_until"] = (datetime.now(UTC) + timedelta(minutes=5)).isoformat()
+            save()
             try:
                 api.upload_reel(container, stream, job["size"])
-            except APIError as error:
-                if limit_failure(str(error)) or "2207032" in (str(error.subcode), str(error.code)):
-                    raise
-                if not error.retry_upload and error.status not in {500, 502, 503, 504}:
-                    raise
-                failures = state.get("upload_failures", 0) + 1
-                delay = 60 * 2 ** (failures - 1) if failures <= 3 else 60
-                retry_at = datetime.now(UTC) + timedelta(seconds=delay)
-                action = f"before retry {failures}/3" if failures <= 3 else "for a final status check"
-                state.update(status="processing", upload_failures=failures,
-                             upload_retry_at=retry_at.isoformat(),
-                             detail=f"{error} Checking Meta again in {delay}s {action}.")
-                return retry_at
-        state.pop("upload_failures", None)
+            except (APIError, ConnectionFailure) as error:
+                if isinstance(error, APIError):
+                    if limit_failure(str(error)) or "2207032" in (str(error.subcode), str(error.code)):
+                        raise
+                    if not (error.processing_failed or temporary_failure(error)):
+                        state.pop("verify_until", None)
+                        raise
+                now = datetime.now(UTC)
+                state.update(status="processing", verify_until=(now + timedelta(minutes=5)).isoformat(),
+                             detail=f"{error} Checking container status in 60s.")
+                save()
+                return now + timedelta(minutes=1)
+        state.pop("verify_until", None)
         state["uploaded_at"] = datetime.now(UTC).isoformat()
+        save()
 
     now = datetime.now(UTC)
     if now >= max(publish_at, datetime.fromisoformat(state["uploaded_at"])) + timedelta(minutes=5):

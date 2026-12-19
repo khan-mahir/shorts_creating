@@ -7,7 +7,7 @@ from unittest.mock import patch
 import numpy as np
 
 import clip_review
-from publish_shorts import clips_at
+from publish_shorts import PublishError, clips_at
 
 
 class EditorialSelectionTests(unittest.TestCase):
@@ -91,10 +91,42 @@ class EditorialSelectionTests(unittest.TestCase):
                 clip_review.write_clip_review("ffmpeg", folder, [(name, []) for name in reviews])
 
             self.assertEqual(
-                {path.name for path, _ in clips_at(folder)},
+                {r["file"] for r in json.loads((folder / "CLIP_SELECTION.json").read_text())["ready"]},
                 {"null.mp4", "none.mp4", "empty.mp4", "ready.mp4"},
             )
 
+
+            self.assertEqual([p.name for p, _ in clips_at(folder)], ["null.mp4", "none.mp4"])
+            self.assertTrue((folder / "TOP_2.txt").is_file())
+
+    def test_current_reserves_and_review_gate(self):
+        from clip_selection import file_revision, write_selection
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            files = [root / f"{i}.mp4" for i in range(5)]
+            for file in files:
+                file.write_bytes(file.name.encode())
+            ready = [dict(file=f.name, **file_revision(f.stat())) for f in files]
+            with self.assertRaises(PublishError):
+                clips_at(root)
+            write_selection(root, ready, reviewing=True)
+            with self.assertRaises(PublishError):
+                clips_at(root)
+            write_selection(root, ready)
+            files[0].unlink()
+            files[1].write_bytes(b"changed")
+            self.assertEqual([f for f, _ in clips_at(root)], files[2:4])
+            self.assertEqual(clips_at(files[4])[0][0], files[4])
+            with self.assertRaises(PublishError):
+                clips_at(files[1])
+
+    def test_hook_preference(self):
+        from shortlist import picks
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "CLIP_REVIEW.txt").write_text("1. READY | a.mp4\n   Opening activity: 00:04.0\n2. READY | b.mp4\n   Opening activity: 00:00.5")
+            self.assertEqual(picks(root, ["a.mp4", "b.mp4"]), ["b.mp4", "a.mp4"])
+            self.assertEqual(picks(root, []), [])
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,9 +35,12 @@ class APIError(PublishError):
         self.status = status
         debug = payload.get("debug_info")
         debug = debug if isinstance(debug, dict) else {}
+        self.processing_failed = (
+            status == 400 and str(debug.get("message", "")).strip().rstrip(".").casefold()
+            == "request processing failed"
+        )
         self.retry_upload = debug.get("retriable") is True or (
-            debug.get("retriable") is not False and status == 400
-            and str(debug.get("message", "")).strip().rstrip(".").casefold() == "request processing failed"
+            debug.get("retriable") is not False and self.processing_failed
         )
         error = payload.get("error", {})
         self.subcode = error.get("error_subcode") if isinstance(error, dict) else None

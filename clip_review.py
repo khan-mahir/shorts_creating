@@ -670,9 +670,10 @@ def write_clip_review(ffmpeg, folder, clips, *, auto_edit=False, preserve_ready=
             continue
         ready.append({"file": item.filename, **revision})
 
-    _save_report(report, reviews, f"{summary} Ready to schedule: {len(ready)} of {len(reviews)}.")
+    _save_report(report, reviews, f"{summary} Passed review: {len(ready)} of {len(reviews)}.")
     write_selection(folder, ready, skipped=[item.filename for item in reviews if item.verdict == "Skip"])
-    print(f"       {len(ready)} of {len(reviews)} clips are ready to schedule.", flush=True)
+    from shortlist import shortlist
+    shortlist(folder, ready)
     return report
 
 

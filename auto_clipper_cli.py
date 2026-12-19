@@ -1,7 +1,7 @@
 """
 FULLY AUTOMATIC YOUTUBE SHORTS PIPELINE
 ========================================
-Paste a YouTube link → get up to 10 upload-ready Shorts from its strongest moments.
+Paste a YouTube link → get up to two upload-ready Shorts from its strongest moments.
 Uses local analysis by default; optional ChatterMate AI is currently disabled.
 Nothing is saved except the output folder.
 
@@ -71,7 +71,8 @@ eye_cascade = cv2.CascadeClassifier(
     cv2.data.haarcascades + 'haarcascade_eye_tree_eyeglasses.xml'
 )
 USE_CHATTERMATE_API = False
-MAX_SHORTS = 10
+import editorial
+MAX_SHORTS = 2
 
 # ─── Hype keywords for smart moment detection ─────────────────────────
 HYPE_WORDS = {
@@ -272,7 +273,8 @@ def _caption_windows(cues, total_sec, clip_duration, scan_start):
     last_start = total_sec - clip_duration
     if last_start < scan_start:
         return
-    starts = sorted(set(range(scan_start, int(last_start) + 1, 2)) | {last_start})
+    step = 1 if clip_duration == 45 else 2
+    starts = sorted(set(range(scan_start, int(last_start) + 1, step)) | {last_start})
     cues = sorted(cues, key=lambda cue: cue[0])
     cue_starts = [start for start, _, _ in cues]
     longest_cue = max((end - start for start, end, _ in cues), default=0.0)
@@ -284,7 +286,7 @@ def _caption_windows(cues, total_sec, clip_duration, scan_start):
 
 
 def _select_non_overlapping(candidates, clip_duration, minimum_score):
-    """Choose the highest-scoring batch of at most 10 non-overlapping windows."""
+    """Choose the highest-scoring batch of at most two non-overlapping windows."""
     qualified = [(start, float(score - minimum_score)) for start, score in candidates if score > minimum_score]
     starts = [start for start, _ in qualified]
     previous = [bisect_right(starts, start - clip_duration, hi=index) for index, start in enumerate(starts)]
@@ -765,37 +767,7 @@ def limit_title(title, max_length=70):
 
 
 def generate_short_title(clip_captions, idx, video_title, used_titles):
-    """Select a distinct caption excerpt, with a source-based fallback."""
-    candidates = {}
-    for caption in clip_captions:
-        for excerpt in re.split(r"(?<=[.!?])\s+|(?<=[।！？。])", clean_title(caption)):
-            title = limit_title(excerpt.strip())
-            key = title_key(title)
-            if key in used_titles or sum(char.isalnum() for char in key) < 8:
-                continue
-            # Favor complete, informative lines and use keywords only to rank them.
-            score = min(len(title), 55) / 10
-            score += 2 if title.endswith(tuple(".?!।！？。")) else 0
-            score += max(
-                (weight for phrase, weight, pattern in _HYPE_PATTERNS
-                 if phrase not in _LOW_SIGNAL_HYPE and pattern.search(key)),
-                default=0,
-            )
-            candidates[title] = score
-
-    if candidates:
-        return max(candidates, key=candidates.get)
-
-    source = clean_title(video_title) or "Video highlight"
-    suffix = f" | Clip {idx}"
-    title = limit_title(source, 70 - len(suffix)) + suffix
-    # A spoken excerpt can also match the fallback verbatim.
-    attempt = 1
-    while title_key(title) in used_titles:
-        attempt += 1
-        suffix = f" | Clip {idx} ({attempt})"
-        title = limit_title(source, 70 - len(suffix)) + suffix
-    return title
+    return editorial.title_for(clip_captions, idx, video_title, used_titles, title_key)
 
 
 def generate_description(channel_name, video_title, idx, clip_text, *, source_url=""):
@@ -812,7 +784,7 @@ def generate_description(channel_name, video_title, idx, clip_text, *, source_ur
             break
 
     # Build hashtags
-    hashtags = ["#Shorts", "#Gaming", "#Viral"]
+    hashtags = ["#Shorts", "#Gaming", "#Gameplay"]
     if channel_name:
         tag = channel_name.replace(" ", "")
         hashtags.insert(1, f"#{tag}")
@@ -834,7 +806,7 @@ def generate_description(channel_name, video_title, idx, clip_text, *, source_ur
     if any(w in clip_text for w in ["funny", "laugh", "lol", "lmao"]):
         hashtags.append("#Funny")
 
-    # Keep unique, max 15
+    # Keep unique, max 5
     seen = set()
     unique_tags = []
     for t in hashtags:
@@ -842,7 +814,7 @@ def generate_description(channel_name, video_title, idx, clip_text, *, source_ur
         if tl not in seen:
             seen.add(tl)
             unique_tags.append(t)
-    hashtags = unique_tags[:15]
+    hashtags = unique_tags[:5]
 
     headline = f"{channel_name} stream highlight" if channel_name else "Stream highlight"
     source_line = f"📺 Full stream: {source_url}\n" if source_url else ""
@@ -923,7 +895,7 @@ def generate_platform_pack(title, description, hashtags, channel_name):
     if len(tiktok) > 150:
         tiktok = (hook[:80].rstrip() + " " + " ".join(tiktok_tags[:3])).strip()[:150]
     x_line = hook.rstrip(".!").lower()
-    facebook = f"{hook}\n{credit}\nFollow for the next clip."
+    facebook = f"{hook}\n{credit} {chr(32).join(ig_tags[:3])}"
     linkedin_credit = f"A short highlight from {channel_name}." if channel_name else credit
     linkedin = (
         f"{hook}\n\n"
@@ -961,28 +933,12 @@ def suggested_post_slots(timezone_name="Asia/Dhaka"):
     """Generic next-48h slots. Labeled as defaults, not this account's history."""
     zone = ZoneInfo(timezone_name)
     now = datetime.now(zone)
-    hours = {
-        "YouTube Shorts": 18,
-        "TikTok": 19,
-        "Instagram": 12,
-        "X": 12,
-        "Facebook": 13,
-        "LinkedIn": 9,
-    }
     slots = []
-    for offset, (platform, hour) in enumerate(hours.items()):
-        candidate = now.replace(minute=0, second=0, microsecond=0)
-        candidate = candidate.replace(hour=hour) + timedelta(hours=offset)
-        if candidate <= now:
-            candidate += timedelta(days=1)
-        if candidate > now + timedelta(hours=48):
-            candidate = now + timedelta(hours=4 + offset)
-        slots.append({
-            "platform": platform,
-            "local_time": candidate.strftime("%Y-%m-%d %H:%M"),
-            "timezone": timezone_name,
-            "source": "default (not your account history)",
-        })
+    for name in editorial.HOURS:
+        for idx in range(2):
+            candidate = editorial.slot(now,name,idx)
+            slots.append(dict(platform=name.title(),local_time=candidate.strftime("%Y-%m-%d %H:%M"),
+                              timezone=timezone_name,source="experimental slot"))
     return slots
 
 
@@ -1030,19 +986,23 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,44,&H0000FFFF,&H000000FF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,640,1
+Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,640,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    events = []
+    break_mark = r"\N"
+    hook = editorial.hook_for(non_overlapping)
+    events = [r"Dialogue: 1,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\an8\pos(540,210)\fs68\bord6\fad(65,140)}"+hook]
     for s, e, txt in non_overlapping:
+        txt = txt.replace("{","").replace("}","").replace("\\"," ")
+
         if len(txt) > 30:
             mid = len(txt) // 2
             sp = txt.find(" ", mid)
             if sp != -1:
                 txt = txt[:sp] + r"\N" + txt[sp+1:]
-        events.append(f"Dialogue: 0,{sec_to_ass(s)},{sec_to_ass(e)},Default,,0,0,0,,{txt}")
+        events.append(f"Dialogue: 0,{sec_to_ass(s)},{sec_to_ass(e)},Default,,0,0,0,,{break_mark.join(editorial.highlight(line) for line in txt.split(break_mark))}")
 
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write(ass_header + "\n".join(events) + "\n")
@@ -1438,8 +1398,8 @@ def select_local_moments(url, cues, total_sec, clip_duration, scan_start, *, sou
     return moments
 
 
-def download_clip(url, start, end, work_dir):
-    """Fetch fresh media URLs on retry, then try alternate audio and video formats."""
+def download_clip(url, start, end, work_dir, *, retry=False):
+    """Download one section. Only explicit repairs enable format retries."""
     preferred_format = "bestvideo[height<=1080]+bestaudio/best[height<=1080]"
     alternate_format = (
         "bestvideo[height<=1080][vcodec^=avc1][protocol=https]+bestaudio[ext=m4a][protocol=https]/"
@@ -1448,9 +1408,11 @@ def download_clip(url, start, end, work_dir):
     )
     section = f"*{sec_to_hms_precise(start)}-{sec_to_hms_precise(end)}"
     errors = []
-    for attempt, video_format in enumerate((preferred_format, preferred_format, alternate_format), 1):
+    formats = (preferred_format, preferred_format, alternate_format) if retry else (preferred_format,)
+    for attempt, video_format in enumerate(formats, 1):
         result = subprocess.run(
             [YTDLP, "--ffmpeg-location", FFMPEG, "--no-playlist", "--socket-timeout", "20",
+             *([] if retry else ["--retries", "0", "--fragment-retries", "0"]),
              "--downloader-args", "ffmpeg_i:-rw_timeout 20000000",
              "--download-sections", section, "--force-keyframes-at-cuts", "-f", video_format,
              "--encoding", "utf-8", "--no-quiet", "--no-progress", "--print", "after_move:filepath",
@@ -1465,6 +1427,8 @@ def download_clip(url, start, end, work_dir):
         detail = "\n".join(result.stderr.strip().splitlines()[-8:])
         detail = re.sub(r"https?://\S+", "[URL]", detail)
         errors.append(f"Attempt {attempt}: {detail or 'yt-dlp did not produce a clip.'}")
+        if not retry:
+            break
         if attempt == 1:
             print("         ⚠ Download failed; retrying with fresh media URLs...", flush=True)
             time.sleep(1)
@@ -1525,7 +1489,7 @@ def _run_render(command, work_dir, clip_duration, stall_seconds=120):
         return process.returncode, stalled, detail
 
 
-def render_short(source, filter_graph, final_mp4, work_dir, clip_duration):
+def render_short(source, filter_graph, final_mp4, work_dir, clip_duration, audio_fx="anull", *, retry=False):
     """Render locally and publish the MP4 only after FFmpeg finishes successfully."""
     pending_mp4 = Path(work_dir).resolve() / "render.mp4"
     for threads in ([], ["-threads", "1"]):
@@ -1536,7 +1500,7 @@ def render_short(source, filter_graph, final_mp4, work_dir, clip_duration):
             "-filter_complex", filter_graph,
             "-map", "[vout]", "-map", "0:a",
             "-c:v", "libx264", "-preset", "fast", "-crf", "22", *threads,
-            "-af", "aresample=192000,alimiter=limit=0.79:level=false:latency=true,aresample=48000",
+            "-af", audio_fx + ",aresample=192000,alimiter=limit=0.79:level=false:latency=true,aresample=48000",
             "-c:a", "aac", "-b:a", "192k",
             "-movflags", "+faststart", os.fspath(pending_mp4),
         ]
@@ -1544,7 +1508,7 @@ def render_short(source, filter_graph, final_mp4, work_dir, clip_duration):
         if returncode == 0 and pending_mp4.is_file() and pending_mp4.stat().st_size > 10000:
             os.replace(pending_mp4, final_mp4)
             return None
-        if not stalled or threads:
+        if not retry or not stalled or threads:
             return "\n         ".join(detail) if detail else (
                 f"FFmpeg did not create a valid output file (exit {returncode})."
             )
@@ -1552,19 +1516,22 @@ def render_short(source, filter_graph, final_mp4, work_dir, clip_duration):
         print(f"         {detail[0]} Retrying with one decoder and encoder thread...", flush=True)
 
 
-def export_clip(url, st, en, english_cues, gaming_stream, out_dir, filename):
+def export_clip(url, st, en, english_cues, gaming_stream, out_dir, filename, *, retry=False):
     final_mp4 = os.path.join(out_dir, filename)
     with tempfile.TemporaryDirectory(prefix="_clip_", dir=out_dir) as work_dir:
         print("         Downloading source segment...", flush=True)
         try:
-            actual_raw = download_clip(url, st, en, work_dir)
+            actual_raw = download_clip(url, st, en, work_dir, retry=retry)
         except RuntimeError as exc:
             print(f"         Download failed: {exc}", flush=True)
             return None
 
         ass_temp = os.path.join(work_dir, "captions.ass")
         # Generate ASS subtitles
-        timed_subtitles = generate_ass(english_cues, st, en, ass_temp)
+        start_cut, cut, zoom = editorial.analyze(FFMPEG, actual_raw, en-st)
+        fx, audio_fx = editorial.filters(start_cut,cut,zoom,en-st)
+        adjusted = editorial.retime(english_cues,st,en,start_cut,cut)
+        timed_subtitles = generate_ass(adjusted, st, st+min(45.9,en-st-cut), ass_temp)
 
         if gaming_stream:
             print("         Analyzing gameplay framing and facecam...", flush=True)
@@ -1586,10 +1553,12 @@ def export_clip(url, st, en, english_cues, gaming_stream, out_dir, filename):
             )
             layout_status = "Full-screen crop"
         # A relative filter path also works in folders containing apostrophes.
-        filter_graph = f"{layout_filters}; [framed]subtitles=captions.ass[vout]"
+        length = min(45.9,en-st-cut)
+        filter_graph = f"{layout_filters}; [framed]{fx},subtitles=captions.ass[captioned]; " + editorial.loop_end(length)
+        audio_fx += f",afade=t=in:d=0.025,afade=t=out:st={length-.05:.3f}:d=0.05"
 
         print("         Encoding vertical MP4...", flush=True)
-        render_error = render_short(actual_raw, filter_graph, final_mp4, work_dir, en - st)
+        render_error = render_short(actual_raw, filter_graph, final_mp4, work_dir, en - st - cut, audio_fx, retry=retry)
 
     if render_error is not None:
         print(f"         Render failed:\n         {render_error}", flush=True)
@@ -1629,6 +1598,9 @@ def run_full_pipeline(url, *, video_type="Gaming Stream"):
     print(f"       Channel:  {channel_name}", flush=True)
     print(f"       Duration: {sec_to_hms(total_sec)}", flush=True)
 
+    if total_sec < 45:
+        raise RuntimeError("The source video is shorter than the 45-second minimum.")
+
     # Create output folder
     safe_title = safe_filename(video_title)
     safe_channel = safe_filename(channel_name, 20)
@@ -1648,56 +1620,26 @@ def run_full_pipeline(url, *, video_type="Gaming Stream"):
 
     # ── Step 2: Download captions ─────────────────────────────────────
     print("[2/7] 📝 Downloading auto-captions...", flush=True)
-    vtt_file, caption_lang = download_captions(url, out_dir)
-    if vtt_file is None:
-        vtt_file = os.path.join(out_dir, "captions.none.vtt")
-        print("       No caption track was downloaded. Clips will still get English titles and upload captions.", flush=True)
-    else:
-        print(f"       Caption language: {caption_lang}", flush=True)
-    sound_reactions = []
-    cues = parse_vtt(vtt_file, sound_reactions=sound_reactions)
+    with tempfile.TemporaryDirectory(prefix="shorts-captions-") as captions_dir:
+        vtt_file, caption_lang = download_captions(url, captions_dir)
+        if vtt_file is None:
+            vtt_file = os.path.join(captions_dir, "captions.none.vtt")
+            print("       No caption track was downloaded. Clips will still get English titles and upload captions.", flush=True)
+        else:
+            print(f"       Caption language: {caption_lang}", flush=True)
+        sound_reactions = []
+        cues = parse_vtt(vtt_file, sound_reactions=sound_reactions)
     print(f"       Found {len(cues)} caption cues.\n", flush=True)
 
     # ── Step 3: Find best moments ─────────────────────────────────────
-    clip_duration = 45
-    if total_sec < clip_duration:
-        raise RuntimeError("The source video is shorter than the 45-second minimum.")
-    scan_start = 0
-    print("[3/7] 🔍 Looking for standout moments throughout the video...", flush=True)
-    ai_metadata = None
-    if (USE_CHATTERMATE_API and api_key and cues and is_english_track(caption_lang)
-            and total_sec < (MAX_SHORTS + 1) * clip_duration):
-        ai_target = max(1, int((total_sec + 15) // (clip_duration + 15)))
-        print("       Using ChatterMate AI to rank clips and write captions...", flush=True)
-        try:
-            ai_metadata = generate_ai_shorts(
-                cues, total_sec, ai_target, clip_duration, channel_name, video_title,
-                scan_start=scan_start,
-            )
-            print("       ChatterMate returned AI clip picks and platform captions.", flush=True)
-        except Exception as exc:
-            print(f"       ⚠ ChatterMate API failed ({exc})", flush=True)
-            print("       Falling back to local ranking until the API accepts live requests.", flush=True)
-    if ai_metadata is None:
-        moments = select_local_moments(
-            url, cues, total_sec, clip_duration, scan_start, sound_reactions=sound_reactions,
-        )
-    else:
-        moments = [(item["start"], item["end"]) for item in ai_metadata]
-    target = min(MAX_SHORTS, int((total_sec - scan_start) // clip_duration))
-    if len(moments) < target and ai_metadata is None:
-        # Reserve enough room for the remaining full-length clips while retaining ranked starts.
-        selected = sorted(start for start, _ in moments)
-        for index in range(target):
-            if len(selected) == target:
-                break
-            start = scan_start + index * clip_duration
-            if all(abs(start - other) >= clip_duration for other in selected):
-                selected.append(start)
-        if len(selected) < target:
-            selected = [scan_start + index * clip_duration for index in range(target)]
-        moments = [(start, start + clip_duration) for start in sorted(selected)]
-        print(f"       Filled the batch with {len(moments)} non-overlapping windows.", flush=True)
+    # Two 45-second clips fit sources just short of two full 46-second windows.
+    clip_duration = 45 if total_sec < 46 or 90 <= total_sec < 92 else 46
+    print("[3/7] Scoring the entire source before exporting either highlight...", flush=True)
+    moments = select_local_moments(
+        url, cues, total_sec, clip_duration, 0, sound_reactions=sound_reactions,
+    )[:MAX_SHORTS]
+    if len(moments) < MAX_SHORTS:
+        print(f"       Only {len(moments)} qualifying non-overlapping highlights. No filler clips.", flush=True)
     for i, (st, en) in enumerate(moments, 1):
         print(f"       Clip {i:2d}: {sec_to_hms(st)} → {sec_to_hms(en)}", flush=True)
     print(flush=True)
@@ -1711,28 +1653,12 @@ def run_full_pipeline(url, *, video_type="Gaming Stream"):
     used_titles = set()
     for idx, (st, en) in enumerate(moments, 1):
         clip_captions = [text for start, end, text in english_cues if end > st and start < en]
-        if ai_metadata is not None:
-            generated = ai_metadata[idx - 1]
-            title = generated["title"]
-            desc = generated["description"]
-            hashtags = generated["hashtags"]
-            tags = generated["tags"]
-            platforms = generated.get("platforms") or generate_platform_pack(
-                title, desc, hashtags, english_channel
-            )
-            encore = generated.get("encore") or generate_encore_pack(title, hashtags)
-        else:
-            clip_text = " ".join(clip_captions).lower()
-            desc, hashtags = generate_description(english_channel, video_title, idx, clip_text, source_url=url)
-
-        if ai_metadata is None or used_titles.intersection(
-            (title_key(title), title_key(platforms["youtube"]["title"]))
-        ):
-            title = generate_short_title(clip_captions, idx, "Video Highlight", used_titles)
-            platforms = generate_platform_pack(title, desc, hashtags, english_channel)
-            encore = generate_encore_pack(title, hashtags)
-        if ai_metadata is None:
-            tags = generate_upload_tags(english_channel, title, clip_text)
+        clip_text = " ".join(clip_captions).lower()
+        desc, hashtags = generate_description(english_channel, video_title, idx, clip_text, source_url=url)
+        title = generate_short_title(clip_captions, idx, video_title, used_titles)
+        platforms = generate_platform_pack(title, desc, hashtags, english_channel)
+        encore = generate_encore_pack(title, hashtags)
+        tags = generate_upload_tags(english_channel, title, clip_text)
 
         used_titles.update((title_key(title), title_key(platforms["youtube"]["title"])))
         metadata_list.append({
@@ -1754,82 +1680,41 @@ def run_full_pipeline(url, *, video_type="Gaming Stream"):
     print(f"[5/7] 🎬 Rendering {len(metadata_list)} shorts (this takes a while)...\n", flush=True)
     rendered_files = []
 
-    for meta in metadata_list:
-        idx = meta["index"]
-        st  = meta["start"]
-        en  = meta["end"]
-        title_safe = safe_filename(meta["title"], 40)
-        filename = f"Short_{idx:02d}_{title_safe}.mp4"
-
-        print(f"  [{idx}/{len(metadata_list)}] Rendering {filename}...", flush=True)
-
-        timed_subtitles = export_clip(url, st, en, english_cues, gaming_stream, out_dir, filename)
-        if timed_subtitles is not None:
-            meta["filename"] = filename
-            meta["subtitle_cues"] = timed_subtitles
-            rendered_files.append(meta)
-
-    print("\n[6/7] Reviewing and editing the exported clips...", flush=True)
     folder = Path(out_dir)
-    for cycle in range(3):
+    # Keep the public selection pending until review and metadata are complete.
+    with tempfile.TemporaryDirectory(dir=folder, prefix="_review_") as work:
+        stage = Path(work)
+        for meta in metadata_list:
+            idx = meta["index"]
+            filename = f"Short_{idx:02d}_{safe_filename(meta['title'], 40)}.mp4"
+            print(f"  [{idx}/{len(metadata_list)}] Rendering {filename}...", flush=True)
+            try:
+                timed = export_clip(url, meta["start"], meta["end"], english_cues, gaming_stream, work, filename)
+                output = stage / filename
+                if timed is None or not output.is_file() or not output.stat().st_size:
+                    raise RuntimeError("No usable MP4 produced")
+            except (OSError, RuntimeError, subprocess.SubprocessError, cv2.error) as exc:
+                print(f"       Export failed for {filename}: {exc}. No retry or replacement.", flush=True)
+                continue
+            rendered_files.append(dict(meta, filename=filename, subtitle_cues=timed))
+
+        print("\n[6/7] Reviewing the full-length exports...", flush=True)
         report = write_clip_review(
-            FFMPEG, folder, ((meta["filename"], meta["subtitle_cues"]) for meta in rendered_files),
-            auto_edit=True, preserve_ready=cycle > 0,
+            FFMPEG, stage, ((m["filename"], m["subtitle_cues"]) for m in rendered_files),
+            auto_edit=False,
         )
-        selection = json.loads((folder / SELECTION_NAME).read_text(encoding="utf-8"))
+        selection = json.loads((stage / SELECTION_NAME).read_text(encoding="utf-8"))
         approved = {entry["file"] for entry in selection["ready"]}
         for meta in rendered_files:
-            if meta["filename"] not in approved:
-                failed = folder / meta["filename"]
-                if failed.exists():
-                    held = folder / "_held"
-                    held.mkdir(exist_ok=True)
-                    failed.replace(held / failed.name)
-        rendered_files = [meta for meta in rendered_files if meta["filename"] in approved]
-        if len(rendered_files) >= target or cycle == 2:
-            break
-        write_selection(folder, selection["ready"], reviewing=True)
-        filled = {meta["index"] for meta in rendered_files}
-        for idx in range(1, target + 1):
-            if idx in filled:
-                continue
-            start = next((at for at in range(scan_start, int(total_sec - clip_duration) + 1, clip_duration)
-                          if all(at >= end or at + clip_duration <= begin for begin, end in moments)), None)
-            if start is None:
-                if idx > len(metadata_list):
-                    continue
-                start = metadata_list[idx - 1]["start"]
-            end = start + clip_duration
-            moments.append((start, end))
-            lines = [cue for cue in cues if cue[0] < end and cue[1] > start]
-            translated = english_subtitle_cues(lines, caption_lang)
-            captions = [text for _, _, text in translated]
-            title = generate_short_title(captions, idx, "Video Highlight", used_titles)
-            used_titles.add(title_key(title))
-            filename = f"Short_{idx:02d}_{safe_filename(title, 40)}.mp4"
-            print(f"       Replacing missing clip {idx} (attempt {cycle + 1}/2)", flush=True)
-            timed = export_clip(url, start, end, translated, gaming_stream, out_dir, filename)
-            if timed is None:
-                continue
-            clip_text = " ".join(captions).lower()
-            desc, hashtags = generate_description(english_channel, video_title, idx, clip_text, source_url=url)
-            rendered_files.append({
-                "index": idx, "start": start, "end": end, "title": title, "description": desc,
-                "hashtags": hashtags, "tags": generate_upload_tags(english_channel, title, clip_text),
-                "platforms": generate_platform_pack(title, desc, hashtags, english_channel),
-                "encore": generate_encore_pack(title, hashtags), "source_url": url,
-                "filename": filename, "subtitle_cues": timed,
-            })
-        rendered_files.sort(key=lambda meta: meta["index"])
-    print(f"       Review saved to {report.name}", flush=True)
-    if len(rendered_files) < MAX_SHORTS:
-        print(f"       Only {len(rendered_files)} usable clips could be prepared from this source.", flush=True)
-
-    for subtitle_path in Path(out_dir).glob("captions.*.vtt"):
-        try:
-            subtitle_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+            name = meta["filename"]
+            if name in approved:
+                (stage / name).replace(folder / name)
+            else:
+                print(f"       Excluded by review: {name}. No replacement.", flush=True)
+        rendered_files = [m for m in rendered_files if m["filename"] in approved]
+        report.replace(folder / report.name)
+        (stage / "TOP_2.txt").replace(folder / "TOP_2.txt")
+    print(f"       Retained {len(rendered_files)} of {len(moments)} selected highlights.", flush=True)
 
     # ── Step 6: Write UPLOAD_READY.txt ────────────────────────────────
     print(f"\n[7/7] 📄 Writing upload metadata...", flush=True)
@@ -1921,23 +1806,24 @@ def run_full_pipeline(url, *, video_type="Gaming Stream"):
         f.write("Times below are generic defaults, not your account's own history.\n\n")
         f.write("1. Captions: one version per app is already in UPLOAD_READY.txt.\n")
         f.write("2. Instagram: in the app, you can post as a Trial reel (non-followers first).\n")
-        f.write("3. Suggested local times (Asia/Dhaka), at least an hour apart:\n")
+        f.write("3. Suggested local times (Asia/Dhaka), separate slots per platform:\n")
         for slot in slots:
             f.write(f"   - {slot['platform']}: {slot['local_time']} ({slot['source']})\n")
-        f.write("\n4. After ~48 hours, fill this scoreboard from each app (do not guess):\n")
+        f.write("\n4. After 24 and 72 hours, fill this scoreboard from each app (do not guess):\n")
         f.write("   Platform | Views | Shares | Saves | Notes\n")
         f.write("   YouTube  |       |        |       |\n")
-        f.write("   TikTok   |       |        |       |\n")
+        f.write("   Facebook |       |        |       |\n")
         f.write("   Instagram|       |        |       |\n")
-        f.write("   X        |       |        |       |\n")
-        f.write("\n5. Encore: about 7 days later, repost the winner with an encore caption from UPLOAD_READY.txt.\n")
+        f.write("   Also record feed exposure, viewers staying and average watch time.\n")
+        f.write("\n5. Compare TOP_2.txt picks after 24 and 72 hours before choosing the next batch.\n")
         f.write("=" * 70 + "\n")
 
+    write_selection(folder, selection["ready"], skipped=selection.get("skipped", []))
     elapsed = round((time.time() - start_time) / 60, 1)
     print(f"\n{'='*70}", flush=True)
-    print(f" ✅ ALL DONE! {len(rendered_files)} shorts rendered in {elapsed} minutes.", flush=True)
+    print(f" ✅ {len(rendered_files)} approved highlights saved in {elapsed} minutes.", flush=True)
     print(f" 📂 Output folder: {out_dir}", flush=True)
-    print(" 📋 publish_shorts.bat loads the clips marked Ready for scheduling.", flush=True)
+    print(" 📋 publish_shorts.bat loads the TOP_2.txt picks for reviewed folders.", flush=True)
     print(f"{'='*70}\n", flush=True)
 
 
@@ -1990,7 +1876,7 @@ def repair_batch(folder, video_type):
             if name in protected:
                 continue
             print(f"  [{index}/{len(held)}] Repairing {name}", flush=True)
-            timed = export_clip(url, start, end, english_cues, gaming_stream, temporary, name)
+            timed = export_clip(url, start, end, english_cues, gaming_stream, temporary, name, retry=True)
             if timed is None:
                 continue
             original = folder / name
@@ -2002,7 +1888,7 @@ def repair_batch(folder, video_type):
             (Path(temporary) / name).replace(original)
             timed_cues[name] = timed
     reviews = [(path.name, timed_cues.get(path.name, [])) for path in sorted(folder.glob("*.mp4"))]
-    write_clip_review(FFMPEG, folder, reviews, auto_edit=True, preserve_ready=True, protected=protected)
+    write_clip_review(FFMPEG, folder, reviews, auto_edit=False, preserve_ready=True, protected=protected)
     print(f"Reviewed the updated batch in {folder}", flush=True)
 
 
